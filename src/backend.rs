@@ -3132,10 +3132,15 @@ impl Backend {
         Ok(self.start_stream(video_id, found, prefetch))
     }
 
-    /// The saved download, or a stream URL to download from.
+    /// The saved download, a song heard lately, or a stream URL to download from.
     async fn find_stream(&self, video_id: &str) -> anyhow::Result<Found> {
         let id = video_id.to_owned();
         if let Some(shared) = tokio::task::spawn_blocking(move || crate::downloads::open(&id)).await? {
+            return Ok(Found::Saved(shared));
+        }
+        // Heard lately: it opens from the disk cache without a lookup or a download.
+        let (dir, kept) = (self.data_dir().to_path_buf(), video_id.to_owned());
+        if let Some(shared) = tokio::task::spawn_blocking(move || crate::stream_cache::get(&dir, &kept)).await? {
             return Ok(Found::Saved(shared));
         }
         let (source, s) = self.resolve(video_id, Want::Play).await?;
@@ -3158,8 +3163,14 @@ impl Backend {
         self.note_refusal(&shared, source, video_id);
         let refresh = Some(self.refresher(source, video_id, &s));
         let (this, buffer) = (self.clone(), shared.clone());
+        let cache_id = video_id.to_owned();
         self.rt.spawn(async move {
             stream::download(this.http(), s.media, s.user_agent, buffer.clone(), refresh).await;
+            // A whole song stays on disk, so a replay (or the same song coming round
+            // again in a queue) opens without the network.
+            if buffer.segments.is_none() && !buffer.feed && let Some(bytes) = buffer.bytes() {
+                crate::stream_cache::put(this.data_dir(), &cache_id, bytes, buffer.duration_ms, buffer.loudness_db);
+            }
             // Fresh visionOS file URLs refused too: YouTube wants a PO token for them
             // here, past the first MiB. Its HLS segments play without one; the song
             // reopens where it stopped, and the rest of the session goes that way.
