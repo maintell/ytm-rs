@@ -72,7 +72,7 @@ Version: $rpmver
 Release: 1
 Summary: Native YouTube Music client
 License: GPL-3.0-only
-URL: https://github.com/grapedjuice/ytm-rs
+URL: https://github.com/maintell/ytm-rs
 Requires: (libayatana-appindicator3.so.1()(64bit) or libappindicator3.so.1()(64bit))
 Suggests: libayatana-appindicator3.so.1()(64bit)
 Requires: libxkbcommon.so.0()(64bit) libxkbcommon-x11.so.0()(64bit) libwayland-client.so.0()(64bit) libwayland-egl.so.1()(64bit) libEGL.so.1()(64bit)

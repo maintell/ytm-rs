@@ -72,7 +72,7 @@ Depends: $depends
 Recommends: pulseaudio-utils
 Section: sound
 Priority: optional
-Homepage: https://github.com/grapedjuice/ytm-rs
+Homepage: https://github.com/maintell/ytm-rs
 Description: Native YouTube Music client
  A fast, native YouTube Music client.
 EOF

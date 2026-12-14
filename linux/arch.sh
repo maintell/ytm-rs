@@ -49,7 +49,7 @@ pkgver=0.0.0
 pkgrel=1
 pkgdesc='Native YouTube Music client'
 arch=('x86_64')
-url='https://github.com/grapedjuice/ytm-rs'
+url='https://github.com/maintell/ytm-rs'
 license=('GPL-3.0-only' 'Apache-2.0')
 # The libraries it links. The tray's appindicator is loaded at run time, and so are the
 # window's libraries: GTK brings Wayland's, EGL and most of X11's, but not

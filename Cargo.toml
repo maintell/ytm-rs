@@ -3,7 +3,7 @@ name = "ytm-rs"
 version = "0.4.2"
 edition = "2024"
 license = "GPL-3.0-only"
-repository = "https://github.com/grapedjuice/ytm-rs"
+repository = "https://github.com/maintell/ytm-rs"
 description = "Native YouTube Music client"
 
 [dependencies]
