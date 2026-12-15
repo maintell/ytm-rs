@@ -509,6 +509,29 @@ impl Queue {
         entry.map(|e| &e.track)
     }
 
+    /// The next `n` songs in play order (fewer when the queue ends).
+    pub fn upcoming_n(&self, n: usize) -> Vec<&Track> {
+        let Some(i) = self.index else { return Vec::new() };
+        if self.repeat == Repeat::One || self.entries.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for k in 1.. {
+            if out.len() >= n {
+                break;
+            }
+            let at = match self.repeat {
+                Repeat::All => (i + k) % self.entries.len(),
+                _ => match i.checked_add(k).filter(|&j| j < self.entries.len()) {
+                    Some(j) => j,
+                    None => break,
+                },
+            };
+            out.push(&self.entries[at].track);
+        }
+        out
+    }
+
     /// A song started: it no longer waits for a playlist's next songs.
     pub fn started(&mut self) {
         if let Some(fill) = &mut self.fill {

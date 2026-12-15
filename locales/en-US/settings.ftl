@@ -561,6 +561,16 @@ settings-proxy-restart-desc = The new proxy setting is used from the next start.
 ## Storage
 
 settings-cache-cleared = Cache cleared: { $size } freed
+settings-cache-cap = Cache limit
+settings-cache-cap-desc = Room for the songs kept on disk. No limit fills the disk.
+settings-cache-unlimited = No limit
+settings-cache-gb = { $gb } GB
+settings-cache-prefetch = Songs ahead
+settings-cache-prefetch-desc = How many of the next songs are fetched whole, so skipping ahead doesn't wait.
+settings-cache-liked = Keep liked songs
+settings-cache-liked-desc = While nothing plays, liked songs are fetched so they open without the network. The limit is raised to fit them.
+settings-cache-folder = Kept songs folder
+settings-cache-cap-raised = { $count } liked songs need about { $gb } GB, so the cache limit is now { $gb } GB. No limit keeps them all.
 # How much the cache takes up, or a clear freed. { $size } is a number, such as 12 or 1.4.
 settings-size-mb = { $size } MB
 settings-size-gb = { $size } GB

@@ -951,6 +951,7 @@ impl App {
             }
             Resp::LoggedIn(v) => self.on_logged_in(v, now),
             Resp::Error(e) => self.on_error(e, None, false),
+            Resp::Notice(m) => self.toast(m),
             Resp::LoadFailed { load, failed } => match *failed {
                 Resp::Offline => self.on_offline(Some(load)),
                 Resp::Error(e) => self.on_error(e, Some(load), false),
