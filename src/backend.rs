@@ -3654,12 +3654,11 @@ impl Backend {
     /// A song visionOS can't play, from the signed-in players in turn (`signed_in_order`).
     /// `blocked`: visionOS ran into YouTube's bot check.
     async fn signed_in(&self, session: &webmusic::Session, video_id: &str, want: Want, blocked: bool) -> anyhow::Result<(Source, ResolvedStream)> {
-        let premium = self.is_premium(session).await;
         // Downloads stay on the file stream: they're saved as the file it is.
         let safari = want == Want::Play && self.backup_stream.load(Ordering::Relaxed);
         let mut last = None;
         let mut feed_asked = false;
-        for source in signed_in_order(premium, safari, blocked, |s| self.refused(video_id, s)) {
+        for source in signed_in_order(safari, blocked, |s| self.refused(video_id, s)) {
             // Should visionOS ask to sign in for an episode of a podcast added by RSS
             // (it says those aren't available too), the web player has its file.
             if source != Source::WebMusic
@@ -3831,14 +3830,14 @@ impl Backend {
 
     async fn visionos_stream(&self, video_id: &str, want: Want) -> anyhow::Result<innertube::Stream> {
         let vd = self.api.visitor_data(false).await?;
-        match innertube::audio_stream(&self.http(), video_id, &vd, want).await {
+        match innertube::audio_stream(&self.http(), &self.jsc, video_id, &vd, want).await {
             Ok(s) => Ok(s),
             Err(e) if needs_account(&e) => Err(e),
             Err(e) => {
                 // A stale/flagged visitor ID is the usual cause; retry once with a fresh one.
                 log::info!("visionOS player: {e:#}; retrying with new visitor data");
                 let vd = self.api.visitor_data(true).await?;
-                innertube::audio_stream(&self.http(), video_id, &vd, want).await
+                innertube::audio_stream(&self.http(), &self.jsc, video_id, &vd, want).await
             }
         }
     }
@@ -3955,12 +3954,17 @@ enum Source {
     SafariHls,
 }
 
-/// The signed-in players a song visionOS can't play tries in turn: Premium's web player,
-/// the Safari HLS backup (`safari`: playback with the setting on) after a bot check, then
+/// The players a song visionOS can't play tries in turn: the signed-in web player, the
+/// Safari HLS backup (`safari`: playback with the setting on) after a bot check, then
 /// yt-dlp. Those that refused the song's stream lately (`refused`) are passed over.
-fn signed_in_order(premium: bool, safari: bool, blocked: bool, refused: impl Fn(Source) -> bool) -> Vec<Source> {
+///
+/// The web player comes first whether or not the account has Premium: it is the client
+/// YouTube answers like a browser (it carries the session's cookies), and Premium only
+/// decides which bitrate it offers. yt-dlp comes last because it cannot play a
+/// bot-checked song at all.
+fn signed_in_order(safari: bool, blocked: bool, refused: impl Fn(Source) -> bool) -> Vec<Source> {
     let ytdlp = if blocked { Source::YtDlpAfterBotCheck } else { Source::YtDlp };
-    [premium.then_some(Source::WebMusic), (safari && blocked).then_some(Source::SafariHls), Some(ytdlp)].into_iter().flatten().filter(|&s| !refused(s)).collect()
+    [Some(Source::WebMusic), (safari && blocked).then_some(Source::SafariHls), Some(ytdlp)].into_iter().flatten().filter(|&s| !refused(s)).collect()
 }
 
 /// Whether visionOS's file is out for a song: it refused the song's stream lately
@@ -4607,16 +4611,16 @@ mod resolve_tests {
     fn a_refused_player_is_passed_over_for_the_next() {
         use Source::*;
         let none = |_: Source| false;
-        assert_eq!(signed_in_order(false, false, false, none), [YtDlp]);
-        assert_eq!(signed_in_order(true, true, false, none), [WebMusic, YtDlp]);
+        assert_eq!(signed_in_order(false, false, none), [WebMusic, YtDlp]);
+        assert_eq!(signed_in_order(true, false, none), [WebMusic, YtDlp]);
         // The Safari backup only stands in after a bot check, with the setting on.
-        assert_eq!(signed_in_order(false, false, true, none), [YtDlpAfterBotCheck]);
-        assert_eq!(signed_in_order(true, true, true, none), [WebMusic, SafariHls, YtDlpAfterBotCheck]);
+        assert_eq!(signed_in_order(false, true, none), [WebMusic, YtDlpAfterBotCheck]);
+        assert_eq!(signed_in_order(true, true, none), [WebMusic, SafariHls, YtDlpAfterBotCheck]);
         // A refusal moves the song on, rather than back to the same player.
-        assert_eq!(signed_in_order(true, true, true, |s| s == WebMusic), [SafariHls, YtDlpAfterBotCheck]);
-        assert_eq!(signed_in_order(false, true, true, |s| s == SafariHls), [YtDlpAfterBotCheck]);
+        assert_eq!(signed_in_order(true, true, |s| s == WebMusic), [SafariHls, YtDlpAfterBotCheck]);
+        assert_eq!(signed_in_order(true, true, |s| s == SafariHls), [WebMusic, YtDlpAfterBotCheck]);
         // Each one refused: none is left, and the song fails rather than loops.
-        assert!(signed_in_order(true, true, true, |_| true).is_empty());
+        assert!(signed_in_order(true, true, |_| true).is_empty());
     }
 
     #[test]
@@ -4649,7 +4653,7 @@ mod resolve_tests {
         let (http, solver) = (reqwest::Client::new(), jsc::Solver::new(&dir));
         let id = std::env::var("YTM_RSS_EPISODE").unwrap_or_else(|_| "M77cW_SUPm4".into());
         let vd = api.visitor_data(false).await.unwrap();
-        let Err(e) = innertube::audio_stream(&http, &id, &vd, Want::Aac).await else { panic!("visionOS played {id}") };
+        let Err(e) = innertube::audio_stream(&http, &solver, &id, &vd, Want::Aac).await else { panic!("visionOS played {id}") };
         println!("visionOS: {e:#}");
         assert!(not_available(&e), "{e:#}");
         let t = std::time::Instant::now();

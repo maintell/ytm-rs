@@ -390,15 +390,7 @@ impl Session {
     /// script's signature timestamp, see [`player_body`].
     async fn player(&self, http: &reqwest::Client, video_id: &str, sts: u32) -> anyhow::Result<Value> {
         let resp = self.post(http, "https://music.youtube.com", "player", ("67", VERSION, UA), player_body(video_id, sts)).await?;
-        let status = &resp["playabilityStatus"];
-        if status["status"] != "OK" {
-            return Err(crate::innertube::Refused {
-                status: status["status"].as_str().unwrap_or("UNPLAYABLE").to_owned(),
-                reason: status["reason"].as_str().unwrap_or("no reason given").to_owned(),
-            }
-            .into());
-        }
-        Ok(resp)
+        playable(resp)
     }
 
     /// The episode's file when `video_id` is from a podcast added by RSS, `None` for
@@ -416,41 +408,109 @@ impl Session {
     pub async fn audio_stream(&self, http: &reqwest::Client, solver: &Solver, video_id: &str, want: Want) -> anyhow::Result<Audio> {
         let player = solver.player(http).await?;
         let resp = self.player(http, video_id, player.sts).await?;
-        if let Some(feed) = feed_of(&resp)? {
-            return Ok(Audio::Feed(feed));
-        }
-        let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
-        let f = pick_format(formats, want).ok_or_else(|| anyhow::anyhow!("no audio stream in web player response"))?;
-        log::info!("web music: {video_id} itag {} ({} kbps)", f["itag"], f["bitrate"].as_u64().unwrap_or(0) / 1000);
-        let size = f["contentLength"].as_str().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!("unknown stream size"))?;
-        let duration_ms = f["approxDurationMs"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0);
-        let loudness_db = crate::innertube::loudness(&resp, f);
-
-        // Either a plain URL, or `signatureCipher` = s=<challenge>&sp=<param>&url=<url>.
-        let (raw, cipher) = match f["url"].as_str() {
-            Some(u) => (u.to_owned(), None),
-            None => {
-                let c = f["signatureCipher"].as_str().ok_or_else(|| anyhow::anyhow!("format has no URL"))?;
-                let q: Vec<(String, String)> = Url::parse(&format!("http://x/?{c}"))?.query_pairs().into_owned().collect();
-                let get = |k: &str| q.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
-                let url = get("url").ok_or_else(|| anyhow::anyhow!("cipher has no url"))?;
-                let s = get("s").ok_or_else(|| anyhow::anyhow!("cipher has no signature"))?;
-                (url, Some((s, get("sp").unwrap_or_else(|| "signature".into()))))
-            }
-        };
-        let mut url = Url::parse(&raw)?;
-        let mut pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
-        let n = pairs.iter().find(|(k, _)| k == "n").map(|(_, v)| v.clone());
-        let (n_out, sig_out) = solver.solve(&player, n, cipher.as_ref().map(|(s, _)| s.clone())).await?;
-        if let Some(n) = n_out {
-            pairs.iter_mut().filter(|(k, _)| k == "n").for_each(|(_, v)| *v = n.clone());
-        }
-        if let (Some(sig), Some((_, sp))) = (sig_out, cipher) {
-            pairs.push((sp, sig));
-        }
-        url.query_pairs_mut().clear().extend_pairs(pairs);
-        Ok(Audio::YouTube(Stream { url: url.into(), size, duration_ms, loudness_db, opus: is_opus(f) }))
+        stream_of(&resp, solver, &player, video_id, want, None).await
     }
+}
+
+/// The web player's stream for `video_id` with no cookies at all: what the site's own
+/// page asks for. YouTube answers it where it refuses the anonymous visionOS client with
+/// a bot check, which no header or token in that client's request changes.
+///
+/// `visitor_data`: the id the request carries, which `player_pot` must be bound to (that
+/// is what the web client's `serviceIntegrityDimensions` takes, and a stream URL from a
+/// request without it is cut off at about 1 MiB). `url_pot` is the video's own token for
+/// the stream URL.
+pub async fn anonymous_audio_stream(
+    http: &reqwest::Client,
+    solver: &Solver,
+    video_id: &str,
+    want: Want,
+    visitor_data: &str,
+    player_pot: Option<&str>,
+    url_pot: Option<&str>,
+) -> anyhow::Result<Audio> {
+    let player = solver.player(http).await?;
+    let resp = anonymous_player(http, video_id, player.sts, visitor_data, player_pot).await?;
+    stream_of(&resp, solver, &player, video_id, want, url_pot).await
+}
+
+/// The web player's answer for a request that carries none of the account's cookies.
+async fn anonymous_player(http: &reqwest::Client, video_id: &str, sts: u32, visitor_data: &str, pot: Option<&str>) -> anyhow::Result<Value> {
+    const ORIGIN: &str = "https://music.youtube.com";
+    let mut body = player_body(video_id, sts);
+    body["context"]["client"]["visitorData"] = serde_json::json!(visitor_data);
+    if let Some(pot) = pot {
+        body["serviceIntegrityDimensions"] = serde_json::json!({"poToken": pot});
+    }
+    let resp = http
+        .post(format!("{ORIGIN}/youtubei/v1/player?prettyPrint=false"))
+        .header("User-Agent", UA)
+        .header("X-YouTube-Client-Name", "67")
+        .header("X-YouTube-Client-Version", VERSION)
+        .header("Origin", ORIGIN)
+        .header("X-Origin", ORIGIN)
+        .header("Referer", format!("{ORIGIN}/watch?v={video_id}"))
+        .header("X-Goog-Visitor-Id", visitor_data)
+        .timeout(std::time::Duration::from_secs(if crate::proxy::active().resolve().is_some() { 30 } else { 10 }))
+        .json(&body)
+        .send()
+        .await?;
+    playable(resp.error_for_status()?.json().await?)
+}
+
+/// `resp` when the web player says it's playable; otherwise its refusal, which the
+/// callers tell apart (`needs_account`, `bot_check` in `innertube`).
+fn playable(resp: Value) -> anyhow::Result<Value> {
+    let status = &resp["playabilityStatus"];
+    if status["status"] != "OK" {
+        return Err(crate::innertube::Refused {
+            status: status["status"].as_str().unwrap_or("UNPLAYABLE").to_owned(),
+            reason: status["reason"].as_str().unwrap_or("no reason given").to_owned(),
+        }
+        .into());
+    }
+    Ok(resp)
+}
+
+/// The stream `pick_format` takes for `want`, from a web player response: the challenges
+/// on its URL solved by `solver`, and `pot` (the video's PO token) on it, which
+/// googlevideo wants to serve the stream past about 1 MiB.
+async fn stream_of(resp: &Value, solver: &Solver, player: &crate::jsc::Player, video_id: &str, want: Want, pot: Option<&str>) -> anyhow::Result<Audio> {
+    if let Some(feed) = feed_of(resp)? {
+        return Ok(Audio::Feed(feed));
+    }
+    let formats = resp["streamingData"]["adaptiveFormats"].as_array().map(Vec::as_slice).unwrap_or_default();
+    let f = pick_format(formats, want).ok_or_else(|| anyhow::anyhow!("no audio stream in web player response"))?;
+    log::info!("web music: {video_id} itag {} ({} kbps)", f["itag"], f["bitrate"].as_u64().unwrap_or(0) / 1000);
+    let size = f["contentLength"].as_str().and_then(|s| s.parse().ok()).ok_or_else(|| anyhow::anyhow!("unknown stream size"))?;
+    let duration_ms = f["approxDurationMs"].as_str().and_then(|d| d.parse().ok()).unwrap_or(0);
+    let loudness_db = crate::innertube::loudness(resp, f);
+
+    // Either a plain URL, or `signatureCipher` = s=<challenge>&sp=<param>&url=<url>.
+    let (raw, cipher) = match f["url"].as_str() {
+        Some(u) => (u.to_owned(), None),
+        None => {
+            let c = f["signatureCipher"].as_str().ok_or_else(|| anyhow::anyhow!("format has no URL"))?;
+            let q: Vec<(String, String)> = Url::parse(&format!("http://x/?{c}"))?.query_pairs().into_owned().collect();
+            let get = |k: &str| q.iter().find(|(key, _)| key == k).map(|(_, v)| v.clone());
+            let url = get("url").ok_or_else(|| anyhow::anyhow!("cipher has no url"))?;
+            let s = get("s").ok_or_else(|| anyhow::anyhow!("cipher has no signature"))?;
+            (url, Some((s, get("sp").unwrap_or_else(|| "signature".into()))))
+        }
+    };
+    let mut url = Url::parse(&raw)?;
+    let mut pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+    let n = pairs.iter().find(|(k, _)| k == "n").map(|(_, v)| v.clone());
+    let (n_out, sig_out) = solver.solve(player, n, cipher.as_ref().map(|(s, _)| s.clone())).await?;
+    if let Some(n) = n_out {
+        pairs.iter_mut().filter(|(k, _)| k == "n").for_each(|(_, v)| *v = n.clone());
+    }
+    if let (Some(sig), Some((_, sp))) = (sig_out, cipher) {
+        pairs.push((sp, sig));
+    }
+    url.query_pairs_mut().clear().extend_pairs(pairs);
+    let stream = Stream { url: url.into(), size, duration_ms, loudness_db, opus: is_opus(f) };
+    Ok(Audio::YouTube(crate::innertube::with_pot(stream, pot)))
 }
 
 pub enum Audio {

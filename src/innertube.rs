@@ -102,16 +102,23 @@ pub async fn album_queue(http: &reqwest::Client, playlist_id: &str) -> anyhow::R
 }
 
 /// Opus (itag 251, about 130-160 kbps) when the song has it and `want` takes it, else AAC.
-pub async fn audio_stream(http: &reqwest::Client, video_id: &str, visitor_data: &str, want: Want) -> anyhow::Result<Stream> {
-    match player_with(http, video_id, visitor_data, &VISIONOS, None).await {
+pub async fn audio_stream(http: &reqwest::Client, solver: &crate::jsc::Solver, video_id: &str, visitor_data: &str, want: Want) -> anyhow::Result<Stream> {
+    match player_with(http, video_id, visitor_data, &VISIONOS).await {
         Ok(resp) => pick_audio(&resp, video_id, want, "visionOS"),
-        // YouTube wants to know the request came from a browser before it hands out a
-        // stream: answer with the tokens it asks for and ask again.
+        // A bot check refuses this client outright, and nothing in its request body
+        // changes that (a PO token there is the web client's business). The web player is
+        // the one YouTube still answers, and its stream needs the video's token to play
+        // past about 1 MiB.
         Err(e) if bot_check(&e) => {
-            log::info!("visionOS: {video_id} bot check, asking again with PO tokens");
-            let (player, url) = pots(video_id, visitor_data).await;
-            let resp = player_with(http, video_id, visitor_data, &VISIONOS, player.as_deref()).await?;
-            Ok(with_pot(pick_audio(&resp, video_id, want, "visionOS")?, url.as_deref()))
+            log::info!("visionOS: {video_id} bot check; asking the web player instead");
+            // The web client wants its own token in the request body, bound to the visitor
+            // data that request carries; the video's goes on the stream URL.
+            let player_pot = pot_for(visitor_data, "the web player request").await;
+            let url_pot = pot_for(video_id, "the stream URL").await;
+            match crate::webmusic::anonymous_audio_stream(http, solver, video_id, want, visitor_data, player_pot.as_deref(), url_pot.as_deref()).await? {
+                crate::webmusic::Audio::YouTube(s) => Ok(s),
+                crate::webmusic::Audio::Feed(_) => anyhow::bail!("an episode of a podcast added by RSS needs the signed-in web player"),
+            }
         }
         Err(e) => Err(e),
     }
@@ -119,31 +126,14 @@ pub async fn audio_stream(http: &reqwest::Client, video_id: &str, visitor_data: 
 
 /// [`audio_stream`] as iOS Producer, for a Made for Kids song (see [`IOS_PRODUCER`]).
 pub async fn ios_producer_audio_stream(http: &reqwest::Client, video_id: &str, visitor_data: &str) -> anyhow::Result<Stream> {
-    match player_with(http, video_id, visitor_data, &IOS_PRODUCER, None).await {
-        Ok(resp) => pick_audio(&resp, video_id, Want::Aac, "iOS Producer"),
-        Err(e) if bot_check(&e) => {
-            log::info!("iOS Producer: {video_id} bot check, asking again with PO tokens");
-            let (player, url) = pots(video_id, visitor_data).await;
-            let resp = player_with(http, video_id, visitor_data, &IOS_PRODUCER, player.as_deref()).await?;
-            Ok(with_pot(pick_audio(&resp, video_id, Want::Aac, "iOS Producer")?, url.as_deref()))
-        }
-        Err(e) => Err(e),
-    }
+    let resp = player_with(http, video_id, visitor_data, &IOS_PRODUCER).await?;
+    pick_audio(&resp, video_id, Want::Aac, "iOS Producer")
 }
 
 /// The player's bot check: it won't say which video's stream is where it came from.
 /// googlevideo also refuses such a stream's bytes past about 1 MiB.
 fn bot_check(e: &anyhow::Error) -> bool {
     e.downcast_ref::<Refused>().is_some_and(|r| r.status == "LOGIN_REQUIRED")
-}
-
-/// The PO tokens a bot-checked player request wants: one bound to the visitor data, for
-/// `serviceIntegrityDimensions`, and one bound to the video, for the stream URL's `pot`.
-/// Missing ones are only logged: the request is worth making without them.
-async fn pots(video_id: &str, visitor_data: &str) -> (Option<String>, Option<String>) {
-    let player = pot_for(visitor_data, "the player request").await;
-    let url = pot_for(video_id, "the stream URL").await;
-    (player, url)
 }
 
 /// One PO token, bound to `binding`. Minting drives a browser view, so never on the
@@ -159,7 +149,7 @@ async fn pot_for(binding: &str, what: &str) -> Option<String> {
 
 /// `stream` with the video's PO token on its URL, which googlevideo wants to serve past
 /// about 1 MiB.
-fn with_pot(mut stream: Stream, pot: Option<&str>) -> Stream {
+pub(crate) fn with_pot(mut stream: Stream, pot: Option<&str>) -> Stream {
     if let Some(pot) = pot
         && let Ok(mut url) = url::Url::parse(&stream.url)
     {
@@ -301,19 +291,11 @@ const VISIONOS: Client = Client { name: "VISIONOS", id: "101", version: "1.02", 
 const IOS_PRODUCER: Client = Client { name: "IOS_PRODUCER", id: "92", version: "0.147.945", ua: IOS_PRODUCER_UA, model: "iPhone16,2", os: "iPhone", os_version: "18.3.2.22D82" };
 
 async fn player(http: &reqwest::Client, video_id: &str, visitor_data: &str) -> anyhow::Result<Value> {
-    match player_with(http, video_id, visitor_data, &VISIONOS, None).await {
-        // The HLS segments of a bot-checked song are as out of reach as its file: the
-        // player has to answer before either can be read.
-        Err(e) if bot_check(&e) => {
-            let pot = pot_for(visitor_data, "the player request").await;
-            player_with(http, video_id, visitor_data, &VISIONOS, pot.as_deref()).await
-        }
-        other => other,
-    }
+    player_with(http, video_id, visitor_data, &VISIONOS).await
 }
 
-async fn player_with(http: &reqwest::Client, video_id: &str, visitor_data: &str, client: &Client, pot: Option<&str>) -> anyhow::Result<Value> {
-    let mut body = json!({
+async fn player_with(http: &reqwest::Client, video_id: &str, visitor_data: &str, client: &Client) -> anyhow::Result<Value> {
+    let body = json!({
         "context": {"client": {
             "clientName": client.name,
             "clientVersion": client.version,
@@ -331,11 +313,6 @@ async fn player_with(http: &reqwest::Client, video_id: &str, visitor_data: &str,
         "contentCheckOk": true,
         "racyCheckOk": true,
     });
-    // Bound to the visitor data above: the player takes it as proof the request came from
-    // a browser, which is what a bot check asks for.
-    if let Some(pot) = pot {
-        body["serviceIntegrityDimensions"] = json!({"poToken": pot});
-    }
     let resp: Value = http
         .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
         .header("User-Agent", client.ua)
