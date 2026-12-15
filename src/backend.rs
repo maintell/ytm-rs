@@ -144,6 +144,8 @@ pub enum Req {
     SongAlbum(String),
     /// Resolve and download a track ahead of time so skipping to it is instant.
     Prefetch { video_id: String, song_of: Option<Track> },
+    /// Keep every liked song on disk while nothing plays, so they open without the network.
+    CacheLiked,
     /// Open and queue the next track's decoder ahead of the current song's end for gapless playback.
     StageNext { video_id: String, after: u64, generation: u64, song_of: Option<Track>, fallback_duration_ms: u64 },
     /// A staged gapless track began playing: promote its buffer to `current` and report the play.
@@ -224,7 +226,7 @@ impl Req {
             Req::Link { .. } => crate::tr!("link-open"),
             Req::PlayCollection { .. } => crate::tr!("settings-playback"),
             Req::Play { .. } => crate::tr!("settings-playback"),
-            Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } => crate::tr!("settings-playback"),
+            Req::Prefetch { .. } | Req::CacheLiked | Req::StageNext { .. } | Req::GaplessStarted { .. } => crate::tr!("settings-playback"),
             Req::VideoStream { .. } | Req::MusicVideo(_) => crate::tr!("ui-video"),
             Req::Canvas(_) => crate::tr!("settings-animated-covers"),
             Req::Like { .. } | Req::LikeMany { .. } | Req::UnlikeBoth { .. } => crate::tr!("ui-like"),
@@ -254,7 +256,7 @@ impl Req {
 
     /// Background requests fail quietly (logged, no toast).
     fn quiet(&self) -> bool {
-        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_))
+        matches!(self, Req::Suggest { .. } | Req::Account | Req::Channels | Req::ServerQueue | Req::SongRating { .. } | Req::Art { .. } | Req::Radio { smart: true, .. } | Req::Prefetch { .. } | Req::CacheLiked | Req::StageNext { .. } | Req::GaplessStarted { .. } | Req::HomeMore(..) | Req::Lyrics { .. } | Req::Segments { .. } | Req::ArtistPicture { .. } | Req::MusicVideo(_) | Req::LyricsExtras { .. } | Req::Comments { .. } | Req::CommentsPage { .. } | Req::CommentAction { .. } | Req::Related { .. } | Req::Reachable | Req::KeptListed { .. } | Req::SongAlbum(_))
     }
 }
 
@@ -719,6 +721,9 @@ pub enum Resp {
     /// A Speed dial pin taken (true) or removed (false).
     SpeedDialChanged { pinned: bool },
     Error(String),
+    /// A message for the user that isn't a failure (Settings › Storage adjusting the
+    /// limit to fit the liked songs, say).
+    Notice(String),
     /// A request failed because YouTube Music can't be reached at all (no connection):
     /// one plain message for all of them, not each one's error (#353).
     Offline,
@@ -1249,6 +1254,8 @@ pub fn is_downloaded(t: &Track) -> bool {
 
 /// A video id and its stream buffer.
 type StreamSlot = Arc<std::sync::Mutex<Option<(String, Arc<Shared>)>>>;
+/// Songs fetched ahead of the playing one, oldest first (up to the configured number).
+type Prefetched = Arc<std::sync::Mutex<Vec<(String, Arc<Shared>)>>>;
 /// A staged gapless track: generation, video id, and stream buffer.
 type StagedSlot = Arc<std::sync::Mutex<Option<(u64, String, Arc<Shared>)>>>;
 type SongCell = Arc<tokio::sync::OnceCell<Option<Track>>>;
@@ -1315,8 +1322,10 @@ pub struct Backend {
     data_dir: PathBuf,
     lyrics: Arc<lyrics::Client>,
     translate: Arc<crate::translate::Client>,
-    /// The upcoming track, resolved and downloading ahead of time.
-    prefetched: StreamSlot,
+    /// The upcoming tracks, resolved and downloading ahead of time.
+    prefetched: Prefetched,
+    /// A liked-songs run is under way (`cache_liked`).
+    cache_liked: Arc<std::sync::atomic::AtomicBool>,
     /// A track staged into the audio engine for gapless handoff.
     staged: StagedSlot,
     /// The stream most recently started, kept so a replay of a fully downloaded song
@@ -1371,7 +1380,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), cache_liked: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -2059,6 +2068,10 @@ impl Backend {
                     self.prefetch(video_id, song_of).await?;
                     return Ok(None);
                 }
+                Req::CacheLiked => {
+                    self.cache_liked();
+                    return Ok(None);
+                }
                 Req::StageNext { video_id, after, generation, song_of, fallback_duration_ms } => {
                     self.stage_next(&video_id, after, generation, song_of.as_ref(), fallback_duration_ms).await?;
                     return Ok(None);
@@ -2474,10 +2487,9 @@ impl Backend {
     /// Open the next song's stream ahead of time, once the playing one has downloaded.
     /// `song_of`: the music video it stands for, whose song version is what will play.
     async fn prefetch(&self, video_id: String, song_of: Option<Track>) -> anyhow::Result<()> {
-        // For the play it was asked during: a skip in the meantime makes it moot, and so
-        // does a later prefetch (the queue changed: another song is next now).
-        static LATEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let ticket = LATEST.fetch_add(1, Ordering::Relaxed) + 1;
+        // For the play it was asked during: a skip in the meantime makes it moot. (Several
+        // songs ahead are asked for together, so they don't make each other moot; the
+        // number kept ready bounds them instead.)
         let generation = self.audio.status.wanted_gen.load(Ordering::Relaxed);
         // Looked up now, so the play doesn't wait for it.
         let video_id = match self.song_version(&video_id, song_of.as_ref(), PREFETCH_SONG_WAIT).await {
@@ -2486,8 +2498,7 @@ impl Backend {
         };
         let moot = || {
             self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
-                || LATEST.load(Ordering::Relaxed) != ticket
-                || self.prefetched.lock().unwrap().as_ref().is_some_and(|(id, _)| *id == video_id)
+                || self.prefetched.lock().unwrap().iter().any(|(id, _)| *id == video_id)
         };
         if moot() {
             return Ok(());
@@ -2510,9 +2521,62 @@ impl Backend {
         }
         log::debug!("prefetch {video_id}");
         let shared = self.start_stream(&video_id, found?, true);
-        if let Some((_, old)) = prefetched.replace((video_id, shared)) {
+        prefetched.push((video_id, shared));
+        // Only the configured number of songs ahead stay ready; the oldest makes way.
+        let keep = crate::stream_cache::prefetch_count();
+        while prefetched.len() > keep {
+            let (_, old) = prefetched.remove(0);
             old.cancel();
         }
+        Ok(())
+    }
+
+    /// Keep liked songs on disk while nothing plays: the whole Liked Music list, one song
+    /// at a time, stopping as soon as something starts playing. A limit too small for the
+    /// list is raised to what it needs, and the user is told.
+    fn cache_liked(&self) {
+        if self.cache_liked.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let this = self.clone();
+        let generation = self.audio.status.wanted_gen.load(Ordering::Relaxed);
+        self.rt.spawn(async move {
+            if let Err(e) = this.cache_liked_run(generation).await {
+                log::info!("liked songs cache: {e:#}");
+            }
+            this.cache_liked.store(false, Ordering::SeqCst);
+        });
+    }
+
+    async fn cache_liked_run(&self, generation: u64) -> anyhow::Result<()> {
+        let pl = crate::ytm::playlist(&self.api, crate::ytm::LIBRARY_SONGS, true, None).await?;
+        let ids: Vec<String> = pl.tracks.iter().map(|t| t.id.clone()).collect();
+        let total = ids.len();
+        let need_gb = crate::stream_cache::estimate_gb(total);
+        let mut prefs = crate::stream_cache::prefs();
+        if prefs.cap_gb != 0 && prefs.cap_gb < need_gb {
+            prefs.cap_gb = need_gb;
+            crate::stream_cache::set_prefs(prefs);
+            let msg = crate::tr!("settings-cache-cap-raised", count = total.to_string(), gb = need_gb.to_string()).to_owned();
+            log::info!("liked songs cache: {msg}");
+            let _ = self.tx.send(Resp::Notice(msg));
+            self.wake();
+        }
+        let mut kept = 0usize;
+        for id in &ids {
+            if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
+                break;
+            }
+            if crate::stream_cache::has(&self.data_dir(), id) {
+                continue;
+            }
+            // Fetched whole, the way a prefetch is: the download task keeps it on disk.
+            let Ok(found) = self.find_stream(id).await else { continue };
+            let shared = self.start_stream(id, found, true);
+            shared.finished().await;
+            kept += 1;
+        }
+        log::info!("liked songs cache: {kept} of {total} fetched");
         Ok(())
     }
 
@@ -2713,25 +2777,19 @@ impl Backend {
         // Skipped to while lined up for gapless (its prefetch went into that): play from it.
         let staged = self.staged.lock().unwrap().take_if(|(_, id, s)| *id == video_id && self.stream_usable(s)).map(|(_, _, s)| s);
         self.clear_staged();
-        let prefetched = self.prefetched.lock().unwrap().take();
-        let replay = self.current.lock().unwrap().take().filter(|(id, s)| *id == video_id && s.is_complete()).map(|(_, s)| s);
-        let ready = match prefetched {
-            // Not one whose download failed (refused, say): that opens afresh.
-            // Nor a file stream fetched before file streams turned out to be cut off.
-            Some((id, s)) if id == video_id && self.stream_usable(&s) => Some(s),
-            // Replaying the current song keeps the next one's prefetch.
-            other if replay.is_some() => {
-                *self.prefetched.lock().unwrap() = other;
-                replay
-            }
-            // Playback went elsewhere: that prefetch is moot.
-            other => {
-                if let Some((_, s)) = other {
-                    s.cancel();
-                }
-                None
+        // The song's own prefetch, if it still has one that is usable; the others stay
+        // for the songs after it.
+        let prefetched = {
+            let mut slot = self.prefetched.lock().unwrap();
+            match slot.iter().position(|(id, s)| *id == video_id && self.stream_usable(s)) {
+                Some(i) => Some(slot.remove(i).1),
+                None => None,
             }
         };
+        let replay = self.current.lock().unwrap().take().filter(|(id, s)| *id == video_id && s.is_complete()).map(|(_, s)| s);
+        // Not one whose download failed (refused, say): that opens afresh.
+        // Nor a file stream fetched before file streams turned out to be cut off.
+        let ready = prefetched.or(replay);
         let ready = match (ready, staged) {
             (Some(r), Some(st)) => {
                 if !Arc::ptr_eq(&r, &st) {
@@ -2880,7 +2938,10 @@ impl Backend {
         let mut video_id = song.as_ref().map_or(listed, |s| s.id.as_str()).to_owned();
         let buffered = {
             let mut slot = self.prefetched.lock().unwrap();
-            slot.as_ref().is_some_and(|(id, s)| *id == video_id && self.stream_usable(s)).then(|| slot.take().unwrap().1)
+            match slot.iter().position(|(id, s)| *id == video_id && self.stream_usable(s)) {
+                Some(i) => Some(slot.remove(i).1),
+                None => None,
+            }
         }
         .or_else(|| self.current.lock().unwrap().as_ref().filter(|(id, s)| *id == video_id && s.is_complete()).map(|(_, s)| s.clone()))
         // Staged before a pause or seek near the end let it go: the same stream again.
@@ -3149,10 +3210,15 @@ impl Backend {
         Ok(self.start_stream(video_id, found, prefetch))
     }
 
-    /// The saved download, or a stream URL to download from.
+    /// The saved download, a song heard lately, or a stream URL to download from.
     async fn find_stream(&self, video_id: &str) -> anyhow::Result<Found> {
         let id = video_id.to_owned();
         if let Some(shared) = tokio::task::spawn_blocking(move || crate::downloads::open(&id)).await? {
+            return Ok(Found::Saved(shared));
+        }
+        // Heard lately: it opens from the disk cache without a lookup or a download.
+        let (dir, kept) = (self.data_dir().to_path_buf(), video_id.to_owned());
+        if let Some(shared) = tokio::task::spawn_blocking(move || crate::stream_cache::get(&dir, &kept)).await? {
             return Ok(Found::Saved(shared));
         }
         let (source, s) = self.resolve(video_id, Want::Play).await?;
@@ -3175,8 +3241,14 @@ impl Backend {
         self.note_refusal(&shared, source, video_id);
         let refresh = Some(self.refresher(source, video_id, &s));
         let (this, buffer) = (self.clone(), shared.clone());
+        let cache_id = video_id.to_owned();
         self.rt.spawn(async move {
             stream::download(this.http(), s.media, s.user_agent, buffer.clone(), refresh).await;
+            // A whole song stays on disk, so a replay (or the same song coming round
+            // again in a queue) opens without the network.
+            if buffer.segments.is_none() && !buffer.feed && let Some(bytes) = buffer.bytes() {
+                crate::stream_cache::put(this.data_dir(), &cache_id, bytes, buffer.duration_ms, buffer.loudness_db);
+            }
             // Fresh visionOS file URLs refused too: YouTube wants a PO token for them
             // here, past the first MiB. Its HLS segments play without one; the song
             // reopens where it stopped, and the rest of the session goes that way.
@@ -3797,7 +3869,7 @@ impl Backend {
     pub fn set_backup_stream(&self, on: bool) {
         let mut prefetched = self.prefetched.lock().unwrap();
         if self.backup_stream.swap(on, Ordering::Relaxed) != on {
-            if let Some((_, stream)) = prefetched.take() {
+            for (_, stream) in prefetched.drain(..) {
                 stream.cancel();
             }
             drop(prefetched);

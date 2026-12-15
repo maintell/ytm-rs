@@ -506,6 +506,16 @@ settings-proxy-restart-desc = 下次启动时将使用新的代理设置。
 ## Storage
 
 settings-cache-cleared = 缓存已清除：{ $size } 已释放
+settings-cache-cap = 缓存上限
+settings-cache-cap-desc = 保存在磁盘上的歌曲最多能占多少空间。设为不设限会一直占用磁盘。
+settings-cache-unlimited = 不设限
+settings-cache-gb = { $gb } GB
+settings-cache-prefetch = 预取歌曲数
+settings-cache-prefetch-desc = 后面几首会整首下载好，跳过时不用等。
+settings-cache-liked = 缓存喜欢的歌曲
+settings-cache-liked-desc = 没有播放时后台把喜欢的歌曲下载好，下次直接本地打开。上限不够会自动调大。
+settings-cache-folder = 缓存目录
+settings-cache-cap-raised = 喜欢的歌曲有 { $count } 首，约需 { $gb } GB，缓存上限已调整为 { $gb } GB；设为不设限可以全部保留。
 # How much the cache takes up, or a clear freed. { $size } is a number, such as 12 or 1.4.
 settings-size-mb = { $size } MB
 settings-size-gb = { $size } GB

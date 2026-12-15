@@ -1214,9 +1214,12 @@ impl App {
 
     /// Fetch whatever plays after the current track so skipping is instant.
     pub(super) fn prefetch_next(&self) {
-        if let Some(t) = self.queue.upcoming()
-            && self.staged.as_ref().is_none_or(|s| s.track.id != t.id)
-        {
+        // The songs after this one are fetched whole, not just the one next: a queue
+        // picked for you is only a guess, and skipping two ahead shouldn't wait.
+        for t in self.queue.upcoming_n(crate::stream_cache::prefetch_count()) {
+            if self.staged.as_ref().is_some_and(|s| s.track.id == t.id) {
+                continue;
+            }
             self.backend.request(Req::Prefetch { video_id: t.id.clone(), song_of: self.song_of(t) });
         }
     }

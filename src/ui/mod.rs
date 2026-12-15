@@ -1050,6 +1050,10 @@ pub struct App {
     updater: Option<crate::update::Updater>,
     /// The cache Settings › Storage measures and clears.
     storage: crate::cache::Storage,
+    /// Since when nothing has been playing (liked songs are kept then).
+    idle_since: Option<f64>,
+    /// When liked songs were last asked for, so a quiet app doesn't ask every frame.
+    liked_at: Option<f64>,
     auto_update: bool,
     /// Updates from the nightly channel rather than stable.
     update_nightly: bool,
@@ -1221,6 +1225,10 @@ impl App {
         language: Option<String>,
     ) -> Self {
         let get = |k: &str| storage.and_then(|s| s.get_string(k));
+        // The cache's limits (Settings › Storage) come back with the rest of the settings.
+        if let Some(p) = storage.and_then(|s| eframe::get_value::<crate::stream_cache::Prefs>(s, "stream_cache")) {
+            crate::stream_cache::set_prefs(p);
+        }
         // Dev hook: YTM_FONT=<font name> tries a font without saving it.
         theme::set_font_choice(&dev_var("YTM_FONT").map(str::to_owned).or_else(|| get("font")).unwrap_or_default());
         theme::set_lyric_font_choice(&get("lyric_font").unwrap_or_default());
@@ -1461,6 +1469,8 @@ impl App {
             language,
             updater: None,
             storage: Default::default(),
+        idle_since: None,
+        liked_at: None,
             auto_update: get("auto_update").is_none_or(|v| v == "1"),
             update_nightly: crate::update::launch_nightly(
                 get("update_channel").as_deref(),
@@ -2168,6 +2178,21 @@ impl App {
         }));
     }
 
+    /// Settings › Storage: liked songs are kept while nothing plays. Asked for after a
+    /// minute of quiet, then every half hour at most.
+    fn tick_liked_cache(&mut self, now: f64) {
+        if !crate::stream_cache::prefs().idle_liked || self.playing() || self.buffering {
+            self.idle_since = None;
+            return;
+        }
+        let since = *self.idle_since.get_or_insert(now);
+        if now - since < 60.0 || self.liked_at.is_some_and(|t| now - t < 1800.0) {
+            return;
+        }
+        self.liked_at = Some(now);
+        self.backend.request(crate::backend::Req::CacheLiked);
+    }
+
     fn toast(&mut self, msg: impl Into<String>) {
         let msg = without_urls(msg.into());
         if !self.pending_unlikes().is_empty() {
@@ -2535,6 +2560,7 @@ impl eframe::App for App {
         self.sync_scrobbles();
         self.sync_server_queue(refocused, now);
         self.tick_updates(ctx, now);
+        self.tick_liked_cache(now);
         let np = widgets::NowPlaying {
             song: self.playing_song(),
             // Autoplay moved on from it, say: its play button starts it again.
@@ -3112,6 +3138,7 @@ impl App {
         // Where eframe reads it back from, before it sizes the window: the saved size is
         // in points at this zoom. Everything else in egui's memory starts fresh.
         storage.set_string("egui", format!("(options:(zoom_factor:{:?}))", self.zoom));
+        eframe::set_value(storage, "stream_cache", &crate::stream_cache::prefs());
         if std::env::var_os("YTM_MUTE").is_none() {
             storage.set_string("volume", self.audio.own_volume().to_string());
         }

@@ -32,10 +32,13 @@ const STALL: Duration = Duration::from_secs(20);
 /// googlevideo occasionally starts rejecting a URL partway through (HTTP 403);
 /// a freshly resolved URL for the same video resumes the download.
 const MAX_REFRESHES: u32 = 2;
-/// A prefetch only fetches this much (~10 s of audio at 256 kbps, two HLS segments)
-/// until playback actually opens it: enough to start at once, without holding a whole
-/// extra song in memory.
+/// A prefetch fetches this much (~10 s of audio at 256 kbps, two HLS segments) of a
+/// long file until playback actually opens it: enough to start at once, without holding
+/// a whole extra song in memory. Shorter files are prefetched whole (`PREFETCH_WHOLE_UNDER`).
 const HEAD_BLOCKS: usize = 2;
+/// Songs up to this size are prefetched whole (about 12 minutes at 200 kbps): a few
+/// megabytes of memory buys a next song that starts with nothing left to fetch.
+const PREFETCH_WHOLE_UNDER: u64 = 16 * 1024 * 1024;
 /// Files larger than this (about 20 minutes at 256 kbps: long mixes, whole albums in
 /// one video) aren't kept whole. Each reader keeps a window around where it reads,
 /// `AHEAD` blocks forward (about 5 minutes at 256 kbps) and `BEHIND` back; the rest is dropped and
@@ -176,7 +179,11 @@ impl Shared {
 
     #[allow(clippy::too_many_arguments)]
     fn build(n: usize, total: u64, windowed: bool, duration_ms: u64, loudness_db: Option<f32>, opus: bool, feed: bool, segments: Option<Arc<[f64]>>, head_only: bool) -> Arc<Self> {
-        let limit = if head_only { HEAD_BLOCKS.min(n) } else { n };
+        // A prefetch of a normal song fetches all of it: the next song then starts with
+        // nothing left to fetch. Long files keep the head, since their blocks are dropped
+        // as playback moves past them.
+        let whole = total <= PREFETCH_WHOLE_UNDER && !windowed;
+        let limit = if head_only && !whole { HEAD_BLOCKS.min(n) } else { n };
         LIVE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Arc::new(Self {
             inner: Mutex::new(Inner {

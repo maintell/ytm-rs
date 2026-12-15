@@ -13,6 +13,8 @@ const DIRS: &[&str] = &[
     "translations",
     // Lyrics fetched for songs, kept so a replay or restart doesn't ask again.
     "lyrics_cache",
+    // Recently played songs, kept whole so a replay opens at once (see `stream_cache`).
+    "stream_cache",
     // The browser profile the lyrics check runs in (its token, `lyrics_jwt`, stays).
     "webview-lyrics",
     // Downloaded updates: an installer, an unpacked build, the last install's log.
@@ -26,13 +28,19 @@ const UPDATES: &str = "updates";
 
 /// Bytes the cache takes up.
 pub fn size(data_dir: &Path) -> u64 {
-    DIRS.iter().map(|d| dir_size(&data_dir.join(d))).sum()
+    // Kept songs usually sit beside the exe rather than in the data folder (Settings ›
+    // Storage shows where); an old folder in the data folder is still counted above.
+    let kept = crate::stream_cache::dir(data_dir);
+    let kept = if kept.starts_with(data_dir) { 0 } else { dir_size(&kept) };
+    DIRS.iter().map(|d| dir_size(&data_dir.join(d))).sum::<u64>() + kept
 }
 
 /// Delete the cache, keeping downloaded updates when `keep_updates`. Files in use (the
 /// lyrics check's window, if it's open) are skipped. Returns the bytes freed.
 pub fn clear(data_dir: &Path, keep_updates: bool) -> u64 {
-    DIRS.iter().filter(|d| !(keep_updates && **d == UPDATES)).map(|d| clear_dir(&data_dir.join(d))).sum()
+    let kept = crate::stream_cache::dir(data_dir);
+    let kept = if kept.starts_with(data_dir) { 0 } else { clear_dir(&kept) };
+    DIRS.iter().filter(|d| !(keep_updates && **d == UPDATES)).map(|d| clear_dir(&data_dir.join(d))).sum::<u64>() + kept
 }
 
 fn dir_size(dir: &Path) -> u64 {
@@ -157,6 +165,9 @@ mod tests {
 
     #[test]
     fn clears_the_cache_and_keeps_the_rest() {
+        // Kept songs are counted too, and their folder is a global setting: no other
+        // test may point it somewhere else while this one counts bytes.
+        let _quiet = crate::stream_cache::quiet();
         let dir = std::env::temp_dir().join("ytm-rs-cache-test");
         let _ = std::fs::remove_dir_all(&dir);
         for (path, len) in [

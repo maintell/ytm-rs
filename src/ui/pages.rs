@@ -3433,6 +3433,56 @@ fn settings_storage(app: &mut App, ui: &mut Ui) {
                 app.dialog = Some(super::Dialog::ConfirmClearCache);
             }
         });
+        let prefs = crate::stream_cache::prefs();
+        let cap_label = |gb: u64| {
+            if gb == 0 { tr!("settings-cache-unlimited").to_owned() } else { tr!("settings-cache-gb", gb = gb.to_string()) }
+        };
+        divider(ui);
+        setting_row(ui, tr!("settings-cache-cap"), Some(tr!("settings-cache-cap-desc")), |ui| {
+            let btn = dropdown_button(ui, cap_label(prefs.cap_gb).as_str(), 160.0, tr!("settings-cache-cap"));
+            widgets::menu_popup(&btn).show(|ui| {
+                widgets::menu_body(ui, 160.0);
+                for gb in [2u64, 3, 4, 0] {
+                    if option_row(ui, cap_label(gb).as_str(), gb == prefs.cap_gb).clicked() {
+                        let mut p = crate::stream_cache::prefs();
+                        p.cap_gb = gb;
+                        crate::stream_cache::set_prefs(p);
+                        crate::stream_cache::trim(app.backend.data_dir());
+                        ui.close();
+                    }
+                }
+            });
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-cache-prefetch"), Some(tr!("settings-cache-prefetch-desc")), |ui| {
+            let songs = prefs.prefetch.to_string();
+            let btn = dropdown_button(ui, songs.as_str(), 160.0, tr!("settings-cache-prefetch"));
+            widgets::menu_popup(&btn).show(|ui| {
+                widgets::menu_body(ui, 160.0);
+                for n in [3u64, 4, 5, 8, 10, 15] {
+                    if option_row(ui, n.to_string().as_str(), n == prefs.prefetch).clicked() {
+                        let mut p = crate::stream_cache::prefs();
+                        p.prefetch = n;
+                        crate::stream_cache::set_prefs(p);
+                        ui.close();
+                    }
+                }
+            });
+        });
+        divider(ui);
+        setting_row(ui, tr!("settings-cache-liked"), Some(tr!("settings-cache-liked-desc")), |ui| {
+            let mut on = prefs.idle_liked;
+            if toggle(ui, &mut on, tr!("settings-cache-liked")).changed() {
+                let mut p = crate::stream_cache::prefs();
+                p.idle_liked = on;
+                crate::stream_cache::set_prefs(p);
+            }
+        });
+        divider(ui);
+        let kept = crate::stream_cache::dir(app.backend.data_dir()).display().to_string();
+        setting_row(ui, tr!("settings-cache-folder"), Some(kept.as_str()), |ui| {
+            let _ = ui;
+        });
     });
 }
 
