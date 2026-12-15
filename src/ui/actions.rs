@@ -710,13 +710,13 @@ impl App {
 
     pub(super) fn shortcuts(&mut self, ctx: &egui::Context) {
         // Space or the arrows are being picked as a shortcut, not pressed.
-        if self.hotkeys.capturing() {
+        if self.hotkeys_capturing() {
             return;
         }
         let dialog_open = self.dialog.is_some() || !self.download_confirmations.is_empty();
         let backup_prompt_open = self.backup_prompt == super::BackupPrompt::Open && !dialog_open;
         let modal_open = dialog_open || egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer()).is_some();
-        if !modal_open && !backup_prompt_open && !self.palette.is_open() && self.hotkeys.take_open_settings(ctx) {
+        if !modal_open && !backup_prompt_open && !self.palette.is_open() && self.hotkeys_take_open_settings(ctx) {
             if self.mini.target() {
                 self.mini.request(false);
             }

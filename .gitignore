@@ -1,5 +1,12 @@
 /target
 
+# The Android shell: built too, and its library comes from `cargo ndk`.
+/android/local.properties
+/android/.gradle/
+/android/build/
+/android/app/build/
+/android/app/src/main/jniLibs/
+
 installer/Output/
 .claude/
 

@@ -3087,7 +3087,7 @@ pub fn queue_list(app: &mut App, ui: &mut Ui, salt: &str) {
 fn pick_bar(app: &mut App, ctx: &egui::Context, area: Rect, salt: &str) {
     let n = app.queue.entries.len();
     // Keys the picks answer to, with nothing in front of them and no box to type into.
-    let covered = egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer()).is_some() || app.dialog.is_some() || app.hotkeys.capturing();
+    let covered = egui::Popup::is_any_open(ctx) || ctx.memory(|m| m.top_modal_layer()).is_some() || app.dialog.is_some() || app.hotkeys_capturing();
     let (mut extend, mut all) = (None, false);
     if !covered && !ctx.egui_wants_keyboard_input() {
         // Shift+arrows walk the pick, and with just Shift, so a caret or a listbox

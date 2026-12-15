@@ -497,7 +497,7 @@ impl App {
             let (slot, ctx, song_ms) = (d.picked_import.clone(), ui.ctx().clone(), d.track_duration_ms);
             std::thread::spawn(move || {
                 let path = super::picking(|| {
-                    rfd::FileDialog::new()
+                    crate::file_dialog::FileDialog::new()
                         .set_title(crate::tr!("dialog-lyrics-import"))
                         .add_filter(crate::tr!("dialog-lyrics-file-filter"), &["lrc", "txt"])
                         .pick_file()

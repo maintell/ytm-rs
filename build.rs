@@ -1,5 +1,12 @@
 // Embed the app icon into the Windows executable (Explorer, taskbar, shortcuts).
 fn main() {
+    // One name for "a desktop target". The tray icon, global hotkeys and the native
+    // file dialogs have no Android backend, so their modules are left out there
+    // (see the `desktop` cfg checks in src/).
+    println!("cargo:rustc-check-cfg=cfg(desktop)");
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("android") {
+        println!("cargo:rustc-cfg=desktop");
+    }
     println!("cargo:rerun-if-changed=assets/icon/icon.ico");
     theme_covers();
     theme_presets();

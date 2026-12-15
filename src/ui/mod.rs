@@ -16,6 +16,7 @@ mod related;
 mod dev;
 mod dialogs;
 mod find;
+#[cfg(desktop)]
 mod hotkeys;
 mod integrations;
 mod jam;
@@ -945,6 +946,7 @@ pub struct App {
     ab_loop: Option<ab_loop::AbLoop>,
     loop_sought: Option<std::time::Instant>,
     /// The system-wide media shortcuts.
+    #[cfg(desktop)]
     hotkeys: hotkeys::State,
     /// Background animation clock: advances only while music plays, so pausing
     /// freezes the motion instead of jumping when resumed.
@@ -1175,6 +1177,31 @@ fn parse_gains(s: &str) -> Option<crate::audio::eq::Gains> {
 }
 
 impl App {
+    /// Whether a shortcut is being picked on the Shortcuts page. Android has none to
+    /// pick: `ui/hotkeys.rs` is desktop only, its shortcuts being the system's.
+    fn hotkeys_capturing(&self) -> bool {
+        #[cfg(desktop)]
+        {
+            self.hotkeys.capturing()
+        }
+        #[cfg(target_os = "android")]
+        {
+            false
+        }
+    }
+
+    /// Ctrl+, (⌘, on macOS), which opens Settings from anywhere.
+    fn hotkeys_take_open_settings(&mut self, _ctx: &egui::Context) -> bool {
+        #[cfg(desktop)]
+        {
+            self.hotkeys.take_open_settings(_ctx)
+        }
+        #[cfg(target_os = "android")]
+        {
+            false
+        }
+    }
+
     /// While the window is hidden, when the next thing that goes by the clock is due.
     /// `None`: nothing is, and only an event (the audio thread's, a click on the tray)
     /// wakes it.
@@ -1279,6 +1306,7 @@ impl App {
             let b = backend.clone();
             crate::transfer::Transfer::new(backend.data_dir(), Arc::new(move || b.wake()))
         };
+        #[cfg(desktop)]
         let hotkeys = hotkeys::State::new(backend.data_dir());
         let mut app = Self {
             backend,
@@ -1587,6 +1615,7 @@ impl App {
             segment_skipped: None,
             ab_loop: None,
             loop_sought: None,
+            #[cfg(desktop)]
             hotkeys,
             bg_time: 0.0,
             layer_time: 0.0,
@@ -2388,6 +2417,7 @@ impl eframe::App for App {
         }
         self.skip_segments(ctx);
         self.keep_looping(ctx);
+        #[cfg(desktop)]
         hotkeys::poll(self, ctx, frame);
         // System media controls and taskbar buttons follow the player however it changed.
         let playing = self.playing() || self.buffering;
@@ -2971,6 +3001,7 @@ impl eframe::App for App {
         theme::set_mode(&ctx, bar_light);
         self.draw_dialog(&ctx);
         palette::show(self, &ctx);
+        #[cfg(desktop)]
         hotkeys::capture_dialog(self, &ctx);
         notes::card(self, &ctx);
         notes::dialog(self, &ctx);

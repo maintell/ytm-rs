@@ -6,6 +6,17 @@ license = "GPL-3.0-only"
 repository = "https://github.com/maintell/ytm-rs"
 description = "Native YouTube Music client"
 
+# The app is a library (`src/lib.rs`), so Android can load it as `libytm_rs.so` and call
+# `android_main`; the desktop binary (`src/main.rs`) is a few lines around `run`.
+[lib]
+name = "ytm_rs"
+crate-type = ["rlib", "cdylib"]
+path = "src/lib.rs"
+
+[[bin]]
+name = "ytm-rs"
+path = "src/main.rs"
+
 [dependencies]
 anyhow = "1.0.104"
 base64 = "0.22.1"
@@ -13,7 +24,9 @@ bytes = "1.12.1"
 crossbeam-channel = "0.5.17"
 directories = "6.0.0"
 discord-rich-presence = "1.1.0"
-eframe = { version = "0.37", default-features = false, features = ["glow", "wgpu_no_default_features", "default_fonts", "system_fonts", "links", "clipboard", "accesskit", "persistence", "wayland", "x11"] }
+# `android-game-activity` is what winit's Android backend needs; `accesskit` only
+# works with it (not with `android-native-activity`).
+eframe = { version = "0.37", default-features = false, features = ["glow", "wgpu_no_default_features", "default_fonts", "system_fonts", "links", "clipboard", "accesskit", "persistence", "wayland", "x11", "android-game-activity"] }
 egui = { version = "0.37.0", features = ["monochrome_emoji_fonts"] }
 futures-util = { version = "0.3.34", default-features = false, features = ["std", "sink"] }
 egui_extras = { version = "0.37.0", default-features = false, features = ["image"] }
@@ -23,7 +36,9 @@ localzone = "0.3.1"
 log = "0.4.34"
 memmap2 = "0.9.11"
 raw-window-handle = "0.6"
-reqwest = { version = "0.12", default-features = false, features = ["default-tls", "gzip", "json", "socks"] }
+# TLS: the desktop uses the system's stack (`default-tls`), Android rustls, which
+# needs no OpenSSL built for it. See the per-target tables at the end.
+reqwest = { version = "0.12", default-features = false, features = ["gzip", "json", "socks"] }
 rubato = "5.1.0"
 rodio = { version = "0.22.2", default-features = false, features = ["playback", "symphonia-aac", "symphonia-isomp4", "symphonia-mp3"] }
 rquickjs = "0.14.0"
@@ -40,12 +55,10 @@ souvlaki = "0.8.3"
 tao = "0.37.1"
 tokio = { version = "1.53.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util"] }
 wry = "0.57.0"
-rfd = "0.17.2"
-tray-icon = "0.26.1"
 url = "2.5.8"
 # The opt-in renderer: Vulkan, Metal on macOS (renderer.rs).
-wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "metal"] }
-tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect", "native-tls"] }
+wgpu = { version = "30.0.1", default-features = false, features = ["std", "parking_lot", "wgsl", "vulkan", "metal", "gles"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["connect"] }
 mp4ameta = "0.13.0"
 # Tags of Opus downloads (Vorbis comments in Ogg), and the Ogg pages they are written in.
 lofty = "0.25.5"
@@ -58,8 +71,6 @@ rusty-opus = "1.0.2"
 unicode-bidi = "0.3"
 # Cutting the tray menu's song line between letters a reader sees as one (tray.rs).
 unicode-segmentation = "1.13.3"
-# System-wide media shortcuts (hotkeys.rs).
-global-hotkey = "0.9"
 # The interface in the listener's language, from locales/, built in (i18n.rs).
 fluent-templates = "0.15.1"
 # The system's languages, for the default one.
@@ -74,8 +85,6 @@ liblzma = { version = "0.4.9", features = ["static"] }
 # AirPlay speakers (airplay.rs): finding them on the network (only with Settings ›
 # Network › Allow local network scan on).
 mdns-sd = "0.22.0"
-# Chromecast speakers' control channel is TLS (chromecast.rs); already here for reqwest.
-native-tls = "0.2"
 # AirPlay 2's transient pairing (SRP over RFC 5054's 3072-bit group) and its
 # encryption (airplay/pair.rs).
 num-bigint = "0.4.8"
@@ -123,6 +132,31 @@ cpal = "0.18.2"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+# Desktop only: none of these have an Android backend. A tray icon and global
+# hotkeys are desktop ideas; rfd has no Android backend for its dialogs; and
+# native-tls would need OpenSSL built for the NDK (Android uses rustls below).
+[target.'cfg(not(target_os = "android"))'.dependencies]
+tray-icon = "0.26.1"
+global-hotkey = "0.9"
+rfd = "0.17.2"
+native-tls = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["default-tls"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["native-tls"] }
+
+# Android: winit's activity glue for the entry point (src/lib.rs), and rustls for
+# every TLS connection: reqwest, the remote's WebSocket, and Chromecast's control
+# channel.
+#
+# rquickjs-sys 0.14 ships no aarch64-linux-android bindings, so an Android build needs
+# `src/bindings/aarch64-linux-android.rs` in the crate the registry fetched (the
+# aarch64-unknown-linux-gnu ones work, copied over the QuickJS C API) — from a vendor
+# copy or an upstream patch, until rquickjs carries Android itself.
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { version = "0.30.13", features = ["android-game-activity"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio-tungstenite = { version = "0.30.0", default-features = false, features = ["rustls-tls-webpki-roots"] }
 
 [profile.release]
 opt-level = 3

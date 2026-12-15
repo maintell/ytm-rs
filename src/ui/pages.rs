@@ -2793,9 +2793,11 @@ fn settings_tab(app: &mut App, ui: &mut Ui, tab: SettingsTab) {
         }
         SettingsTab::Downloads => settings_downloads(app, ui),
         SettingsTab::Shortcuts => {
+            #[cfg(desktop)]
             settings_section(ui, tab.label(), None, None, |ui| {
                 super::hotkeys::settings_rows(app, ui, &[crate::hotkeys::Cmd::OpenSettings]);
             });
+            #[cfg(desktop)]
             super::hotkeys::settings_section(app, ui);
             settings_shortcuts(ui);
         }
