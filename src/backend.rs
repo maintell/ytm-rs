@@ -2567,7 +2567,7 @@ impl Backend {
             if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
                 break;
             }
-            if crate::stream_cache::has(&self.data_dir(), id) {
+            if crate::stream_cache::has(self.data_dir(), id) {
                 continue;
             }
             // Fetched whole, the way a prefetch is: the download task keeps it on disk.
@@ -2781,10 +2781,8 @@ impl Backend {
         // for the songs after it.
         let prefetched = {
             let mut slot = self.prefetched.lock().unwrap();
-            match slot.iter().position(|(id, s)| *id == video_id && self.stream_usable(s)) {
-                Some(i) => Some(slot.remove(i).1),
-                None => None,
-            }
+            let at = slot.iter().position(|(id, s)| *id == video_id && self.stream_usable(s));
+            at.map(|i| slot.remove(i).1)
         };
         let replay = self.current.lock().unwrap().take().filter(|(id, s)| *id == video_id && s.is_complete()).map(|(_, s)| s);
         // Not one whose download failed (refused, say): that opens afresh.
@@ -2938,10 +2936,8 @@ impl Backend {
         let mut video_id = song.as_ref().map_or(listed, |s| s.id.as_str()).to_owned();
         let buffered = {
             let mut slot = self.prefetched.lock().unwrap();
-            match slot.iter().position(|(id, s)| *id == video_id && self.stream_usable(s)) {
-                Some(i) => Some(slot.remove(i).1),
-                None => None,
-            }
+            let at = slot.iter().position(|(id, s)| *id == video_id && self.stream_usable(s));
+            at.map(|i| slot.remove(i).1)
         }
         .or_else(|| self.current.lock().unwrap().as_ref().filter(|(id, s)| *id == video_id && s.is_complete()).map(|(_, s)| s.clone()))
         // Staged before a pause or seek near the end let it go: the same stream again.
