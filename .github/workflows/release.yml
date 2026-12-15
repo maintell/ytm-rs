@@ -10,20 +10,17 @@ name: Release
 # release, the one copies before 2.0.3 read, unless the repository variable
 # HOLD_LATEST is set: then 2.0.3 stays it, to bring 2.0.2 back to 0.x.
 #
-# Nightly: at 11:47 PM Central, if main has changes to the app (its code, assets, build
-# or packaging) that no release or nightly was built from, the same
-# files are built from it as version <version>-nightly.<date>, named after the version it
-# leads up to (see .github/scripts/nightly-version.sh; YTM_VERSION tells the app), and
-# published as a prerelease, tagged v<version>-nightly.<date>, with
-# the commits since the last release or nightly as its notes. The app's nightly channel
-# reads those; the latest release is never one of them. Only the newest few are kept.
+# Nightly: dispatched by hand (see the `nightly` input), if main has changes to the app
+# (its code, assets, build or packaging) that no release or nightly was built from, the
+# same files are built from it as version <version>-nightly.<date>, named after the
+# version it leads up to (see .github/scripts/nightly-version.sh; YTM_VERSION tells the
+# app), and published as a prerelease, tagged v<version>-nightly.<date>, with the commits
+# since the last release or nightly as its notes. The app's nightly channel reads those;
+# the latest release is never one of them. Only the newest few are kept. This fork does
+# not build one on a schedule.
 on:
   push:
     tags: ["v*"]
-  schedule:
-    # Off the hour: GitHub delays or drops scheduled runs near it.
-    - cron: "47 23 * * *"
-      timezone: "America/Chicago"
   workflow_dispatch:
     inputs:
       nightly:
@@ -56,7 +53,7 @@ jobs:
 
       - id: v
         env:
-          NIGHTLY: ${{ github.event_name == 'schedule' || inputs.nightly == true }}
+          NIGHTLY: ${{ inputs.nightly == true }}
         # See the script for how the version is picked.
         run: bash .github/scripts/nightly-version.sh
 
