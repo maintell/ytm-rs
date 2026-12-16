@@ -524,13 +524,19 @@ impl Queue {
         entry.map(|e| &e.track)
     }
 
-    /// The next `n` songs in play order (fewer when the queue ends).
-    pub fn upcoming_n(&self, n: usize) -> Vec<&Track> {
+    /// The next `n` songs that would really play next: on Repeat All the wrap comes back
+    /// to the song playing itself once (it's the queue's last new song, not a repeat of
+    /// the current one), never a hidden or hidden-explicit one (those are skipped at the
+    /// song's end), and the same song twice in the queue only once.
+    pub fn upcoming_n_filtered(&self, n: usize, hidden: &std::collections::HashSet<String>) -> Vec<&Track> {
         let Some(i) = self.index else { return Vec::new() };
         if self.repeat == Repeat::One || self.entries.is_empty() {
             return Vec::new();
         }
         let mut out = Vec::new();
+        let seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let mut seen = seen;
+        let skipped_explicit_only = self.hide_explicit;
         for k in 1.. {
             if out.len() >= n {
                 break;
@@ -542,7 +548,19 @@ impl Queue {
                     None => break,
                 },
             };
-            out.push(&self.entries[at].track);
+            let track = &self.entries[at].track;
+            // On Repeat All the walk wraps to the song playing itself: it isn't a new
+            // song to fetch ahead, and it's the last place a set would look.
+            if self.repeat == Repeat::All && k > 1 && self.entries.len() > 1 && at == i {
+                break;
+            }
+            if hidden.contains(&track.id) || (skipped_explicit_only && track.explicit) {
+                continue;
+            }
+            if !seen.insert(track.id.as_str()) {
+                continue;
+            }
+            out.push(track);
         }
         out
     }
