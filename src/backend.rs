@@ -1325,6 +1325,8 @@ pub struct Backend {
     translate: Arc<crate::translate::Client>,
     /// The upcoming tracks, resolved and downloading ahead of time.
     prefetched: Prefetched,
+    /// One prefetch at a time: two asked for together would fetch the same songs twice.
+    prefetching: Arc<tokio::sync::Mutex<()>>,
     /// A liked-songs run is under way (`cache_liked`).
     cache_liked: Arc<std::sync::atomic::AtomicBool>,
     /// A track staged into the audio engine for gapless handoff.
@@ -1381,7 +1383,7 @@ impl Backend {
         {
             log::warn!("proxy relay: {e:#}");
         }
-        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), cache_liked: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default() };
+        let backend = Self { rt: Arc::new(rt), api, tx, audio, wake, prefetched: Default::default(), prefetching: Default::default(), cache_liked: Default::default(), staged: Default::default(), current: Default::default(), data_dir, lyrics, translate, jsc, premium: Arc::new(tokio::sync::Mutex::new(Err(None))), hq: Default::default(), backup_stream: Default::default(), clean: Default::default(), visionos_hls: Default::default(), refusals: Default::default(), songs: Default::default(), batch: Default::default(), new_playlists: Default::default() };
         backend.keep_signed_in();
         Ok(backend)
     }
@@ -2491,6 +2493,10 @@ impl Backend {
     ///
     /// `song_of`: the music video a song stands for, whose song version is what will play.
     async fn prefetch_ahead(&self, songs: Vec<(String, Option<Track>)>) -> anyhow::Result<()> {
+        // One at a time: two asks close together (a song starting while another's set is
+        // still coming) would otherwise fetch the same songs twice, each cancelling what
+        // the other started.
+        let _one = self.prefetching.lock().await;
         // Resolved here, so playing them doesn't wait for it, and so the set kept below is
         // the one that will be played.
         let mut wanted: Vec<String> = Vec::with_capacity(songs.len());
@@ -2522,11 +2528,13 @@ impl Backend {
             s.finished().await;
         }
         for id in wanted {
-            // Kept and usable already: nothing to do. One that failed or stopped short is
-            // fetched again, rather than holding a place for the rest of the session.
+            // Already this song's, whole or still coming: nothing to do. One that failed is
+            // fetched again, rather than holding a place for the rest of the session. (A
+            // download on its way isn't asked for again: that would cancel it and start
+            // over, and a slow one would never finish.)
             let ready = {
                 let kept = self.prefetched.lock().unwrap();
-                kept.iter().any(|(kept, s)| *kept == id && self.stream_usable(s))
+                kept.iter().any(|(kept, s)| *kept == id && s.error().is_none())
             };
             if ready {
                 continue;
