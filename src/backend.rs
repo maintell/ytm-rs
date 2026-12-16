@@ -142,8 +142,9 @@ pub enum Req {
     Canvas(Track),
     /// The album of a song whose listing didn't name one (a song played from a card).
     SongAlbum(String),
-    /// Resolve and download a track ahead of time so skipping to it is instant.
-    Prefetch { video_id: String, song_of: Option<Track> },
+    /// Fetch the songs that play next, whole, nearest first: exactly these, so a queue that
+    /// changed doesn't keep what was fetched for the one before it.
+    Prefetch { songs: Vec<(String, Option<Track>)> },
     /// Keep every liked song on disk, in the gaps between songs, so they open without the network.
     CacheLiked,
     /// Open and queue the next track's decoder ahead of the current song's end for gapless playback.
@@ -2064,8 +2065,8 @@ impl Backend {
                 }
                 Req::MusicVideo(song) => Resp::MusicVideo { video: self.music_video(&song).await?, song: song.id },
                 Req::Canvas(track) => Resp::Canvas { clip: crate::canvas::find(&self.http(), &self.data_dir, &track).await, video_id: track.id },
-                Req::Prefetch { video_id, song_of } => {
-                    self.prefetch(video_id, song_of).await?;
+                Req::Prefetch { songs } => {
+                    self.prefetch_ahead(songs).await?;
                     return Ok(None);
                 }
                 Req::CacheLiked => {
@@ -2484,49 +2485,70 @@ impl Backend {
         Ok(Resp::Uploaded { done, failed })
     }
 
-    /// Open the next song's stream ahead of time, once the playing one has downloaded.
-    /// `song_of`: the music video it stands for, whose song version is what will play.
-    async fn prefetch(&self, video_id: String, song_of: Option<Track>) -> anyhow::Result<()> {
-        // For the play it was asked during: a skip in the meantime makes it moot. (Several
-        // songs ahead are asked for together, so they don't make each other moot; the
-        // number kept ready bounds them instead.)
-        let generation = self.audio.status.wanted_gen.load(Ordering::Relaxed);
-        // Looked up now, so the play doesn't wait for it.
-        let video_id = match self.song_version(&video_id, song_of.as_ref(), PREFETCH_SONG_WAIT).await {
-            Some(song) => song.id,
-            None => video_id,
-        };
-        let moot = || {
-            self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation
-                || self.prefetched.lock().unwrap().iter().any(|(id, _)| *id == video_id)
-        };
-        if moot() {
-            return Ok(());
-        }
-        // The URL is looked up meanwhile, but the playing song finishes downloading
-        // first: it gets the whole bandwidth.
-        let backup_stream = self.backup_stream.load(Ordering::Relaxed);
-        let playing = self.current.lock().unwrap().as_ref().map(|(_, s)| s.clone());
-        let (found, ()) = tokio::join!(self.find_stream(&video_id), async {
-            if let Some(s) = playing {
-                s.finished().await;
+    /// Fetch the songs that play next, whole and nearest first: exactly the ids given, and no
+    /// others. A queue that changed (a skip, a song added, autoplay's turn) asks with its
+    /// new songs, and what was fetched for the one before it goes.
+    ///
+    /// `song_of`: the music video a song stands for, whose song version is what will play.
+    async fn prefetch_ahead(&self, songs: Vec<(String, Option<Track>)>) -> anyhow::Result<()> {
+        // Resolved here, so playing them doesn't wait for it, and so the set kept below is
+        // the one that will be played.
+        let mut wanted: Vec<String> = Vec::with_capacity(songs.len());
+        for (id, song_of) in songs {
+            let id = match self.song_version(&id, song_of.as_ref(), PREFETCH_SONG_WAIT).await {
+                Some(song) => song.id,
+                None => id,
+            };
+            if !wanted.contains(&id) {
+                wanted.push(id);
             }
-        });
-        if moot() {
+        }
+        // Nothing plays next (Repeat One, or a queue not laid out yet): what's ready stays
+        // ready, for when something does.
+        if wanted.is_empty() {
             return Ok(());
         }
-        let mut prefetched = self.prefetched.lock().unwrap();
-        if self.backup_stream.load(Ordering::Relaxed) != backup_stream {
-            return Ok(());
+        // Out with what the queue no longer plays next: it would take the room of a song
+        // that does, and a skip would never find it.
+        {
+            let mut kept = self.prefetched.lock().unwrap();
+            Self::keep_wanted(&mut kept, &wanted);
         }
-        log::debug!("prefetch {video_id}");
-        let shared = self.start_stream(&video_id, found?, true);
-        prefetched.push((video_id, shared));
-        // Only the configured number of songs ahead stay ready; the oldest makes way.
         let keep = crate::stream_cache::prefetch_count();
-        while prefetched.len() > keep {
-            let (_, old) = prefetched.remove(0);
-            old.cancel();
+        wanted.truncate(keep);
+        // The song playing finishes its download first: it gets the whole bandwidth.
+        let playing = self.current.lock().unwrap().as_ref().map(|(_, s)| s.clone());
+        if let Some(s) = playing {
+            s.finished().await;
+        }
+        for id in wanted {
+            // Kept and usable already: nothing to do. One that failed or stopped short is
+            // fetched again, rather than holding a place for the rest of the session.
+            let ready = {
+                let kept = self.prefetched.lock().unwrap();
+                kept.iter().any(|(kept, s)| *kept == id && self.stream_usable(s))
+            };
+            if ready {
+                continue;
+            }
+            let Ok(found) = self.find_stream(&id).await else { continue };
+            let shared = self.start_stream(&id, found, true);
+            let mut kept = self.prefetched.lock().unwrap();
+            // One attempt's for this song already (two asks close together): this one takes
+            // its place.
+            kept.retain(|(kept, s)| {
+                let same = *kept == id;
+                if same {
+                    s.cancel();
+                }
+                !same
+            });
+            log::debug!("prefetch {id}");
+            kept.push((id, shared));
+            while kept.len() > keep {
+                let (_, old) = kept.remove(0);
+                old.cancel();
+            }
         }
         Ok(())
     }
@@ -2596,6 +2618,18 @@ impl Backend {
         while !self.playback_rests() {
             tokio::time::sleep(STEP).await;
         }
+    }
+
+    /// After the songs fetched ahead are worked out, those the queue no longer plays next go,
+    /// their downloads cancelled: each kept line would take the room of one that plays.
+    fn keep_wanted(kept: &mut Vec<(String, Arc<Shared>)>, wanted: &[String]) {
+        kept.retain(|(id, stream)| {
+            let wanted = wanted.contains(id);
+            if !wanted {
+                stream.cancel();
+            }
+            wanted
+        });
     }
 
     /// Whether a stream has all its bytes in, or stopped without them: a download that failed
@@ -4795,5 +4829,17 @@ mod download_source_tests {
     fn playback_rests_on_songs_that_have_arrived() {
         assert!(Backend::landed(&crate::stream::Shared::from_bytes(vec![1, 2, 3], 1000, None)));
         assert!(!Backend::landed(&crate::stream::Shared::new(3, 1000, None, false, false)));
+    }
+
+    /// The songs fetched ahead are the queue's next ones and no others: one the queue no
+    /// longer plays goes, so its room comes back for a song that does.
+    #[test]
+    fn only_the_songs_the_queue_plays_next_are_kept() {
+        let shared = || crate::stream::Shared::from_bytes(vec![1, 2, 3], 1000, None);
+        let mut kept = vec![("a".to_owned(), shared()), ("b".to_owned(), shared()), ("c".to_owned(), shared())];
+        Backend::keep_wanted(&mut kept, &["b".to_owned(), "c".to_owned(), "d".to_owned()]);
+        assert_eq!(kept.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["b", "c"]);
+        // The one kept back stays as it was, ready to play.
+        assert!(kept.iter().all(|(_, s)| s.is_complete()));
     }
 }
