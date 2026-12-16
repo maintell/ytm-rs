@@ -3419,6 +3419,21 @@ fn settings_storage(app: &mut App, ui: &mut Ui) {
     if let Some(freed) = app.storage.take_freed() {
         app.toast(tr!("settings-cache-cleared", size = crate::cache::size_text(freed)));
     }
+    if let Some(folder) = app.storage.take_folder() {
+        match folder {
+            crate::cache::Folder::Moved(moved) if moved.failed > 0 => {
+                app.toast(tr!("settings-cache-move-left", count = moved.songs, failed = moved.failed));
+            }
+            crate::cache::Folder::Moved(moved) if moved.songs > 0 => {
+                app.toast(tr!("settings-cache-moved", count = moved.songs));
+            }
+            crate::cache::Folder::Moved(_) => {}
+            crate::cache::Folder::Unwritable(dir) => {
+                app.toast(tr!("settings-cache-not-writable", folder = dir.display().to_string()));
+            }
+        }
+        app.storage.remeasure();
+    }
     let now = ui.input(|i| i.time);
     let size = app.storage.size(ui.ctx(), app.backend.data_dir(), now);
     let clearing = app.storage.clearing();
@@ -3481,7 +3496,20 @@ fn settings_storage(app: &mut App, ui: &mut Ui) {
         divider(ui);
         let kept = crate::stream_cache::dir(app.backend.data_dir()).display().to_string();
         setting_row(ui, tr!("settings-cache-folder"), Some(kept.as_str()), |ui| {
-            let _ = ui;
+            let busy = app.storage.moving();
+            if busy {
+                // Picking a folder, then taking the kept songs along: a few GB take a while.
+                widgets::loader(ui);
+            }
+            ui.add_enabled_ui(!busy, |ui| {
+                if pill(ui, tr!("settings-change"), None, false).clicked() {
+                    app.storage.change_folder(ui.ctx(), app.backend.data_dir());
+                }
+            });
+            ui.add_space(6.0);
+            if pill(ui, tr!("settings-open"), Some(icon::FOLDER_OPEN), false).clicked() {
+                crate::stream_cache::open_folder(app.backend.data_dir());
+            }
         });
     });
 }

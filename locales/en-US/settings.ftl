@@ -574,6 +574,18 @@ settings-cache-prefetch-desc = How many of the next songs are fetched whole, so 
 settings-cache-liked = Keep liked songs
 settings-cache-liked-desc = While nothing plays, liked songs are fetched so they open without the network. The limit is raised to fit them.
 settings-cache-folder = Kept songs folder
+# Songs kept on disk were moved to the folder picked. { $count } is how many.
+settings-cache-moved = { $count ->
+    [one] Moved 1 kept song to the new folder.
+   *[other] Moved { $count } kept songs to the new folder.
+}
+# Only some songs could be moved to the folder picked. { $count } moved, { $failed } stayed.
+settings-cache-move-left = { $count ->
+    [one] Moved 1 kept song; { $failed } stayed in the old folder.
+   *[other] Moved { $count } kept songs; { $failed } stayed in the old folder.
+}
+# The folder picked can't be written to, so the setting stays as it was. { $folder } is its path.
+settings-cache-not-writable = The app can't write in { $folder }, so songs stay where they were.
 settings-cache-cap-raised = { $count } liked songs need about { $gb } GB, so the cache limit is now { $gb } GB. No limit keeps them all.
 # How much the cache takes up, or a clear freed. { $size } is a number, such as 12 or 1.4.
 settings-size-mb = { $size } MB

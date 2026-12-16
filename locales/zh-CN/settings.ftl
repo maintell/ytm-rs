@@ -515,6 +515,15 @@ settings-cache-prefetch-desc = 后面几首会整首下载好，跳过时不用�
 settings-cache-liked = 缓存喜欢的歌曲
 settings-cache-liked-desc = 没有播放时后台把喜欢的歌曲下载好，下次直接本地打开。上限不够会自动调大。
 settings-cache-folder = 缓存目录
+# Songs kept on disk were moved to the folder picked. { $count } is how many.
+settings-cache-moved = { $count ->
+    [one] 已把 1 首缓存歌曲迁移到新目录。
+   *[other] 已把 { $count } 首缓存歌曲迁移到新目录。
+}
+# Only some songs could be moved to the folder picked. { $count } moved, { $failed } stayed.
+settings-cache-move-left = 已迁移 { $count } 首缓存歌曲；还有 { $failed } 首留在原目录。
+# The folder picked can't be written to, so the setting stays as it was. { $folder } is its path.
+settings-cache-not-writable = 无法写入 { $folder }，缓存仍留在原目录。
 settings-cache-cap-raised = 喜欢的歌曲有 { $count } 首，约需 { $gb } GB，缓存上限已调整为 { $gb } GB；设为不设限可以全部保留。
 # How much the cache takes up, or a clear freed. { $size } is a number, such as 12 or 1.4.
 settings-size-mb = { $size } MB

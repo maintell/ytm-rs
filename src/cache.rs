@@ -29,17 +29,24 @@ const UPDATES: &str = "updates";
 /// Bytes the cache takes up.
 pub fn size(data_dir: &Path) -> u64 {
     // Kept songs usually sit beside the exe rather than in the data folder (Settings ›
-    // Storage shows where); an old folder in the data folder is still counted above.
+    // Storage shows where); the one in the data folder is counted with the rest above.
     let kept = crate::stream_cache::dir(data_dir);
-    let kept = if kept.starts_with(data_dir) { 0 } else { dir_size(&kept) };
+    let kept = if counted_above(&kept, data_dir) { 0 } else { dir_size(&kept) };
     DIRS.iter().map(|d| dir_size(&data_dir.join(d))).sum::<u64>() + kept
+}
+
+/// Whether the folder kept songs are in is already counted, and cleared, as one of the data
+/// folder's own (`DIRS`): the fallback folder, or the data folder itself, which Settings
+/// must never empty.
+fn counted_above(kept: &Path, data_dir: &Path) -> bool {
+    kept == data_dir || kept == data_dir.join(crate::stream_cache::DIR)
 }
 
 /// Delete the cache, keeping downloaded updates when `keep_updates`. Files in use (the
 /// lyrics check's window, if it's open) are skipped. Returns the bytes freed.
 pub fn clear(data_dir: &Path, keep_updates: bool) -> u64 {
     let kept = crate::stream_cache::dir(data_dir);
-    let kept = if kept.starts_with(data_dir) { 0 } else { clear_dir(&kept) };
+    let kept = if counted_above(&kept, data_dir) { 0 } else { clear_dir(&kept) };
     DIRS.iter().filter(|d| !(keep_updates && **d == UPDATES)).map(|d| clear_dir(&data_dir.join(d))).sum::<u64>() + kept
 }
 
@@ -91,6 +98,19 @@ struct Inner {
     clearing: bool,
     /// What the last clear freed, until it's said.
     freed: Option<u64>,
+    /// A folder is being picked for kept songs, or they are being moved to it.
+    moving: bool,
+    /// What the last folder change did, until it's said.
+    folder: Option<Folder>,
+}
+
+/// Settings › Storage's Change: the folder picked for kept songs, and what moving them
+/// there did.
+pub enum Folder {
+    /// Kept songs moved from the old folder to the picked one.
+    Moved(crate::stream_cache::Moved),
+    /// The picked folder can't be written to: the setting stays as it was.
+    Unwritable(std::path::PathBuf),
 }
 
 /// Measured again this often while Settings shows it: covers keep coming in.
@@ -100,7 +120,13 @@ impl Storage {
     /// The size, `None` until it's measured.
     pub fn size(&mut self, ctx: &egui::Context, data_dir: &Path, now: f64) -> Option<u64> {
         let stale = self.measured.is_none_or(|at| now - at > REMEASURE);
-        if stale && !self.clearing() {
+        // Not while the cache is being cleared or moved: what's measured then is neither
+        // what was there nor what will be.
+        let busy = {
+            let g = self.inner.lock().unwrap();
+            g.clearing || g.moving
+        };
+        if stale && !busy {
             self.measured = Some(now);
             let (inner, dir, ctx) = (self.inner.clone(), data_dir.to_owned(), ctx.clone());
             std::thread::spawn(move || {
@@ -123,7 +149,7 @@ impl Storage {
 
     pub fn clear(&mut self, ctx: &egui::Context, data_dir: &Path, keep_updates: bool) {
         let mut g = self.inner.lock().unwrap();
-        if g.clearing {
+        if g.clearing || g.moving {
             return;
         }
         g.clearing = true;
@@ -143,6 +169,68 @@ impl Storage {
     /// What the last clear freed, once.
     pub fn take_freed(&self) -> Option<u64> {
         self.inner.lock().unwrap().freed.take()
+    }
+
+    /// Whether a folder is being picked, or the kept songs moved to it.
+    pub fn moving(&self) -> bool {
+        self.inner.lock().unwrap().moving
+    }
+
+    /// Settings › Storage's Change: pick a folder off the UI thread, keep songs in it from
+    /// now on, and take the kept ones along. A folder the app can't write to is turned
+    /// down, leaving the setting as it was.
+    pub fn change_folder(&mut self, ctx: &egui::Context, data_dir: &Path) {
+        let mut g = self.inner.lock().unwrap();
+        if g.moving || g.clearing {
+            return;
+        }
+        g.moving = true;
+        drop(g);
+        let (inner, data_dir, ctx) = (self.inner.clone(), data_dir.to_owned(), ctx.clone());
+        std::thread::spawn(move || {
+            let from = crate::stream_cache::dir(&data_dir);
+            let picked = crate::ui::picking(|| {
+                rfd::FileDialog::new().set_title(crate::tr!("settings-cache-folder")).set_directory(&from).pick_folder()
+            });
+            // A folder of the cache's own inside the one picked: what it clears and evicts
+            // is then only ever its own files, whatever else lives in that folder. A
+            // `stream_cache` folder picked itself (the picker opens on the one in use) is
+            // that folder already.
+            let own = Path::new(crate::stream_cache::DIR);
+            let happened = match picked {
+                Some(picked) => {
+                    let to = if picked.file_name() == own.file_name() { picked.clone() } else { picked.join(crate::stream_cache::DIR) };
+                    if !crate::stream_cache::writable(&to) {
+                        // Said as the folder picked, not the one inside it that couldn't be made.
+                        Some(Folder::Unwritable(picked))
+                    } else {
+                        let mut prefs = crate::stream_cache::prefs();
+                        prefs.dir = to.display().to_string();
+                        crate::stream_cache::set_prefs(prefs);
+                        let moved = crate::stream_cache::migrate(&from, &to);
+                        crate::stream_cache::trim(&data_dir);
+                        log::info!("storage: kept songs moved to {} ({moved:?})", to.display());
+                        Some(Folder::Moved(moved))
+                    }
+                }
+                // Closed without picking: nothing changed, and nothing to say.
+                None => None,
+            };
+            let mut g = inner.lock().unwrap();
+            (g.folder, g.moving, g.size) = (happened, false, None);
+            drop(g);
+            ctx.request_repaint();
+        });
+    }
+
+    /// What the last folder change did, once.
+    pub fn take_folder(&self) -> Option<Folder> {
+        self.inner.lock().unwrap().folder.take()
+    }
+
+    /// Measure again next frame: the folder's size changed under it.
+    pub fn remeasure(&mut self) {
+        self.measured = None;
     }
 }
 
@@ -170,6 +258,12 @@ mod tests {
         let _quiet = crate::stream_cache::quiet();
         let dir = std::env::temp_dir().join("ytm-rs-cache-test");
         let _ = std::fs::remove_dir_all(&dir);
+        // A folder of the test's own: the real one would be beside the test binary, and
+        // whatever another run left there is nobody's to count.
+        crate::stream_cache::set_prefs(crate::stream_cache::Prefs {
+            dir: dir.join("kept").display().to_string(),
+            ..crate::stream_cache::Prefs::default()
+        });
         for (path, len) in [
             ("thumbs/a", 100),
             ("webview-lyrics/EBWebView/Default/Cookies", 50),
@@ -178,21 +272,25 @@ mod tests {
             ("webview/Cookies", 9),
             ("app.ron", 3),
             ("lyrics_jwt", 2),
+            ("kept/song.bin", 40),
+            ("kept/song.json", 2),
         ] {
             let p = dir.join(path);
             std::fs::create_dir_all(p.parent().unwrap()).unwrap();
             std::fs::write(&p, vec![0u8; len]).unwrap();
         }
-        assert_eq!(size(&dir), 1150);
-        assert_eq!(clear(&dir, true), 150);
+        assert_eq!(size(&dir), 1192);
+        assert_eq!(clear(&dir, true), 192);
         assert!(dir.join("updates/ytm-rs-setup.exe").exists());
         assert!(dir.join("thumbs").is_dir() && !dir.join("thumbs/a").exists());
         assert!(!dir.join("webview-lyrics/EBWebView").exists());
+        assert!(!dir.join("kept/song.bin").exists(), "a kept song outlived the clear");
         assert_eq!(clear(&dir, false), 1000);
         assert_eq!(size(&dir), 0);
         for kept in ["lyrics/song.lrc", "webview/Cookies", "app.ron", "lyrics_jwt"] {
             assert!(dir.join(kept).exists(), "{kept}");
         }
+        crate::stream_cache::set_prefs(crate::stream_cache::Prefs::default());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
