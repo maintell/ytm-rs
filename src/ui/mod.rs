@@ -2178,19 +2178,27 @@ impl App {
         }));
     }
 
-    /// Settings › Storage: liked songs are kept while nothing plays. Asked for after a
-    /// minute of quiet, then every half hour at most.
+    /// Settings › Storage: liked songs are kept in the gaps between songs. Asked for soon
+    /// after the app starts, and every half hour at most for the songs liked since.
     fn tick_liked_cache(&mut self, now: f64) {
-        if !crate::stream_cache::prefs().idle_liked || self.playing() || self.buffering {
+        // Nothing to keep without a sign-in, and the queue may be the liked songs
+        // themselves: playing it keeps them already, a few ahead at a time, so keeping the
+        // list too would fetch the same songs twice.
+        if !self.logged_in || !crate::stream_cache::prefs().idle_liked || self.queue_is_liked() {
             self.idle_since = None;
             return;
         }
         let since = *self.idle_since.get_or_insert(now);
-        if now - since < 60.0 || self.liked_at.is_some_and(|t| now - t < 1800.0) {
+        if now - since < 15.0 || self.liked_at.is_some_and(|t| now - t < 1800.0) {
             return;
         }
         self.liked_at = Some(now);
         self.backend.request(crate::backend::Req::CacheLiked);
+    }
+
+    /// Whether the queue plays a list of liked songs: Liked Music, or the Songs tab.
+    fn queue_is_liked(&self) -> bool {
+        matches!(&self.queue_source, Some(Target::Playlist(id)) if lists::is_liked_songs(id))
     }
 
     fn toast(&mut self, msg: impl Into<String>) {

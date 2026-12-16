@@ -572,7 +572,7 @@ settings-cache-gb = { $gb } GB
 settings-cache-prefetch = Songs ahead
 settings-cache-prefetch-desc = How many of the next songs are fetched whole, so skipping ahead doesn't wait.
 settings-cache-liked = Keep liked songs
-settings-cache-liked-desc = While nothing plays, liked songs are fetched so they open without the network. The limit is raised to fit them.
+settings-cache-liked-desc = Liked songs are fetched in the gaps between songs, so they open without the network. The limit is raised to fit them.
 settings-cache-folder = Kept songs folder
 # Songs kept on disk were moved to the folder picked. { $count } is how many.
 settings-cache-moved = { $count ->

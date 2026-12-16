@@ -144,7 +144,7 @@ pub enum Req {
     SongAlbum(String),
     /// Resolve and download a track ahead of time so skipping to it is instant.
     Prefetch { video_id: String, song_of: Option<Track> },
-    /// Keep every liked song on disk while nothing plays, so they open without the network.
+    /// Keep every liked song on disk, in the gaps between songs, so they open without the network.
     CacheLiked,
     /// Open and queue the next track's decoder ahead of the current song's end for gapless playback.
     StageNext { video_id: String, after: u64, generation: u64, song_of: Option<Track>, fallback_duration_ms: u64 },
@@ -2531,24 +2531,26 @@ impl Backend {
         Ok(())
     }
 
-    /// Keep liked songs on disk while nothing plays: the whole Liked Music list, one song
-    /// at a time, stopping as soon as something starts playing. A limit too small for the
-    /// list is raised to what it needs, and the user is told.
+    /// Keep liked songs on disk: the whole list, one song at a time, in the gaps between
+    /// songs (what plays, and the few fetched ahead of it, download first). A limit too
+    /// small for the list is raised to what it needs, and the user is told.
     fn cache_liked(&self) {
         if self.cache_liked.swap(true, Ordering::SeqCst) {
             return;
         }
         let this = self.clone();
-        let generation = self.audio.status.wanted_gen.load(Ordering::Relaxed);
         self.rt.spawn(async move {
-            if let Err(e) = this.cache_liked_run(generation).await {
+            if let Err(e) = this.cache_liked_run().await {
                 log::info!("liked songs cache: {e:#}");
             }
             this.cache_liked.store(false, Ordering::SeqCst);
         });
     }
 
-    async fn cache_liked_run(&self, generation: u64) -> anyhow::Result<()> {
+    /// The liked list's songs, kept one at a time. The run outlives a song starting (it
+    /// used to stop there, so a list played through kept almost none of itself): each song
+    /// waits for playback to have what it needs, keeps one, and waits again.
+    async fn cache_liked_run(&self) -> anyhow::Result<()> {
         let pl = crate::ytm::playlist(&self.api, crate::ytm::LIBRARY_SONGS, true, None).await?;
         let ids: Vec<String> = pl.tracks.iter().map(|t| t.id.clone()).collect();
         let total = ids.len();
@@ -2564,9 +2566,16 @@ impl Backend {
         }
         let mut kept = 0usize;
         for id in &ids {
-            if self.audio.status.wanted_gen.load(Ordering::Relaxed) != generation {
+            // Turned off while this ran: what's kept stays, the rest waits for the next run.
+            if !crate::stream_cache::prefs().idle_liked {
                 break;
             }
+            if crate::stream_cache::has(self.data_dir(), id) {
+                continue;
+            }
+            // Playback first: the song playing and the ones fetched ahead of it, whole.
+            self.until_playback_rests().await;
+            // One of them may have been kept, or started playing, while this waited.
             if crate::stream_cache::has(self.data_dir(), id) {
                 continue;
             }
@@ -2578,6 +2587,36 @@ impl Backend {
         }
         log::info!("liked songs cache: {kept} of {total} fetched");
         Ok(())
+    }
+
+    /// Wait until playback has everything it fetches in: what plays, and the few songs
+    /// fetched ahead of it.
+    async fn until_playback_rests(&self) {
+        const STEP: std::time::Duration = std::time::Duration::from_secs(1);
+        while !self.playback_rests() {
+            tokio::time::sleep(STEP).await;
+        }
+    }
+
+    /// Whether a stream has all its bytes in, or stopped without them: a download that failed
+    /// is done downloading too, and waiting on it would keep a run waiting for the session.
+    fn landed(s: &Shared) -> bool {
+        s.is_complete() || s.error().is_some()
+    }
+
+    /// Whether nothing is downloading for playback: the song playing has all its bytes in,
+    /// and so has each song fetched ahead of it. A file long enough to be windowed never is
+    /// while it plays: the run waits for the next song, then.
+    fn playback_rests(&self) -> bool {
+        let playing = {
+            let current = self.current.lock().unwrap();
+            current.as_ref().is_none_or(|(_, s)| Self::landed(s))
+        };
+        if !playing {
+            return false;
+        }
+        let ahead = self.prefetched.lock().unwrap();
+        ahead.iter().all(|(_, s)| Self::landed(s))
     }
 
     /// A song's lyrics and whether they are user-saved custom lyrics. A downloaded song's
@@ -4748,5 +4787,13 @@ mod download_source_tests {
         // Refused for this song lately: out for both.
         assert!(visionos_file_out(false, false, || true));
         assert!(visionos_file_out(true, false, || true));
+    }
+
+    /// The liked-songs run keeps a song only once playback has its own: a stream still
+    /// coming isn't rested, one that's whole (or failed) is.
+    #[test]
+    fn playback_rests_on_songs_that_have_arrived() {
+        assert!(Backend::landed(&crate::stream::Shared::from_bytes(vec![1, 2, 3], 1000, None)));
+        assert!(!Backend::landed(&crate::stream::Shared::new(3, 1000, None, false, false)));
     }
 }

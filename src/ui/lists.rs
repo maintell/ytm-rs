@@ -13,6 +13,12 @@ pub const LIKED_MUSIC: &str = "LM";
 /// Library › Songs: every song saved to the library, kept as a list like Liked Music.
 pub const LIBRARY_SONGS: &str = crate::ytm::LIBRARY_SONGS;
 
+/// Whether `id` names a list of liked songs: Liked Music, or the Songs tab of the library
+/// (the same songs, listed the other way). Playing one of them keeps them by itself.
+pub fn is_liked_songs(id: &str) -> bool {
+    id == LIKED_MUSIC || id == LIBRARY_SONGS
+}
+
 /// Going back to a kept album or playlist reloads it when it's older than this. Edits
 /// made here show at once anyway, and a Spotify transfer reloads Liked Music when done.
 const REFRESH_EVERY: Duration = Duration::from_secs(5 * 60);
@@ -798,7 +804,16 @@ pub(super) mod tests {
     use std::collections::HashSet;
     use std::time::{Duration, Instant};
 
-    use super::{Arrival, Collection, Done, LIBRARY_SONGS, LIKED_MUSIC, Lists, PlaylistSort, RecentEdits, SORT_TRIES, SortWait, Start, Taken, Track, rows_of, take_song, taken};
+    use super::{Arrival, Collection, Done, LIBRARY_SONGS, LIKED_MUSIC, Lists, PlaylistSort, RecentEdits, SORT_TRIES, SortWait, Start, Taken, Track, is_liked_songs, rows_of, take_song, taken};
+
+    /// Both ways the app lists the liked songs, and no other list.
+    #[test]
+    fn the_liked_lists_are_the_two_that_hold_liked_songs() {
+        assert!(is_liked_songs(LIKED_MUSIC));
+        assert!(is_liked_songs(LIBRARY_SONGS));
+        assert!(!is_liked_songs("PLsomething"));
+        assert!(!is_liked_songs(""));
+    }
 
     fn track(id: &str) -> Track {
         Track { id: id.into(), title: id.into(), artists: vec![], ..Default::default() }

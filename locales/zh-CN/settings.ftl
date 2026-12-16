@@ -513,7 +513,7 @@ settings-cache-gb = { $gb } GB
 settings-cache-prefetch = 预取歌曲数
 settings-cache-prefetch-desc = 后面几首会整首下载好，跳过时不用等。
 settings-cache-liked = 缓存喜欢的歌曲
-settings-cache-liked-desc = 没有播放时后台把喜欢的歌曲下载好，下次直接本地打开。上限不够会自动调大。
+settings-cache-liked-desc = 在歌曲之间的空隙里把喜欢的歌曲下载好，下次直接本地打开。上限不够会自动调大。
 settings-cache-folder = 缓存目录
 # Songs kept on disk were moved to the folder picked. { $count } is how many.
 settings-cache-moved = { $count ->
