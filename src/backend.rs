@@ -29,6 +29,119 @@ pub struct UnlikeVersions {
     pub keep: HashSet<String>,
 }
 
+/// A song fetched ahead of the playing one, in play order.
+pub struct PrefetchSong {
+    /// The queue's id for it (a music video's id, for a music video).
+    pub id: String,
+    /// The music video it stands for, when its song version is what plays.
+    pub song_of: Option<Track>,
+    /// Gapless already staged it: it is opening now, so it is kept in the set but not
+    /// fetched here again.
+    pub staged: bool,
+}
+
+/// What one song of a prefetch set resolved to.
+struct ResolvedPrefetch {
+    /// The id the stream opens as (the song version's, for a music video).
+    resolved: String,
+    /// The id the queue listed, tried when the resolved one won't open.
+    listed: String,
+    /// Staged for gapless already: kept in the set, fetched elsewhere.
+    staged: bool,
+}
+
+/// A random whole number in `lo..=hi`.
+fn random_between(lo: u64, hi: u64) -> u64 {
+    if hi <= lo {
+        return lo;
+    }
+    lo + getrandom::u64().unwrap_or_default() % (hi - lo + 1)
+}
+
+/// How long the pause before a prefetched song may fall, in milliseconds: none for the next
+/// song (`ahead` 0), then a random range that grows a little the further ahead it is.
+fn prefetch_delay_bounds(ahead: usize) -> (u64, u64) {
+    if ahead == 0 {
+        return (0, 0);
+    }
+    let step = (ahead as u64 - 1).min(8);
+    let lo = 5_000 + step * 3_000;
+    let hi = lo + 5_999 + step * 1_999;
+    (lo, hi)
+}
+
+/// The random pause before fetching the song `ahead` places after the playing one: none for
+/// the next song (it's fetched at once), then a pause growing with the distance, so the
+/// songs behind it don't go out as one burst (which YouTube's risk control reads as bulk
+/// downloading).
+fn prefetch_delay(ahead: usize) -> std::time::Duration {
+    let (lo, hi) = prefetch_delay_bounds(ahead);
+    std::time::Duration::from_millis(random_between(lo, hi))
+}
+
+/// Pause before a liked song is fetched: 15–40 seconds, so a long liked list doesn't go
+/// out as steady bulk traffic.
+fn liked_gap() -> std::time::Duration {
+    std::time::Duration::from_millis(random_between(15_000, 40_000))
+}
+
+/// How many liked songs are fetched before a longer rest: 6–10.
+fn liked_rest_after() -> usize {
+    random_between(6, 10) as usize
+}
+
+/// The longer rest after that many: two to five minutes.
+fn liked_rest() -> std::time::Duration {
+    std::time::Duration::from_millis(random_between(120_000, 300_000))
+}
+
+/// Sleep for `d`, waking every so often to stop (`false`) when liked-songs caching has been
+/// turned off meanwhile.
+async fn sleep_liked(d: std::time::Duration) -> bool {
+    let deadline = tokio::time::Instant::now() + d;
+    loop {
+        if !crate::stream_cache::prefs().idle_liked {
+            return false;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        tokio::time::sleep((deadline - now).min(std::time::Duration::from_millis(500))).await;
+    }
+}
+
+/// Sleep for `d`, waking early with `false` once `stop()` turns true (a newer prefetch ask).
+async fn sleep_unless(d: std::time::Duration, stop: &impl Fn() -> bool) -> bool {
+    let deadline = tokio::time::Instant::now() + d;
+    loop {
+        if stop() {
+            return false;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        tokio::time::sleep((deadline - now).min(std::time::Duration::from_millis(250))).await;
+    }
+}
+
+/// Wait for `s`'s download to stop (whole or failed), or give up with `false` once `stop()`
+/// turns true first (a newer prefetch ask).
+async fn wait_download(s: &Shared, stop: &impl Fn() -> bool) -> bool {
+    let done = s.finished();
+    tokio::pin!(done);
+    loop {
+        if stop() {
+            return false;
+        }
+        tokio::select! {
+            _ = &mut done => return true,
+            _ = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+        }
+    }
+}
+
 pub enum Req {
     /// Home feed, optionally filtered by a mood chip's params, and whether music videos are
     /// kept in (Show music videos on Home, as it is when asked).
@@ -142,11 +255,9 @@ pub enum Req {
     Canvas(Track),
     /// The album of a song whose listing didn't name one (a song played from a card).
     SongAlbum(String),
-    /// Fetch the songs that play next, whole, nearest first: exactly these, so a queue that
-    /// changed doesn't keep what was fetched for the one before it. `only_staged` is the
-    /// queue's next song staged for gapless and already opening: it counts, but is not
-    /// fetched here.
-    Prefetch { songs: Vec<(String, Option<Track>)>, only_staged: bool },
+    /// Fetch the songs that play next, whole and in play order: exactly these, so a queue that
+    /// changed doesn't keep what was fetched for the one before it.
+    Prefetch { songs: Vec<PrefetchSong> },
     /// Keep every liked song on disk, in the gaps between songs, so they open without the network.
     CacheLiked,
     /// Open and queue the next track's decoder ahead of the current song's end for gapless playback.
@@ -2072,8 +2183,8 @@ impl Backend {
                 }
                 Req::MusicVideo(song) => Resp::MusicVideo { video: self.music_video(&song).await?, song: song.id },
                 Req::Canvas(track) => Resp::Canvas { clip: crate::canvas::find(&self.http(), &self.data_dir, &track).await, video_id: track.id },
-                Req::Prefetch { songs, only_staged } => {
-                    self.prefetch_ahead(songs, only_staged).await?;
+                Req::Prefetch { songs } => {
+                    self.prefetch_ahead(songs).await?;
                     return Ok(None);
                 }
                 Req::CacheLiked => {
@@ -2492,13 +2603,13 @@ impl Backend {
         Ok(Resp::Uploaded { done, failed })
     }
 
-    /// Fetch the songs that play next, whole and nearest first: exactly the ids given, and no
+    /// Fetch the songs that play next, whole and in play order: exactly these, and no
     /// others. A queue that changed (a skip, a song added, autoplay's turn) asks with its
     /// new songs, and what was fetched for the one before it goes.
     ///
-    /// `only_staged`: the set's first song is already opening for gapless; it is kept in the
-    /// set so it isn't cancelled, but it takes no slot and needs no fetch.
-    async fn prefetch_ahead(&self, songs: Vec<(String, Option<Track>)>, only_staged: bool) -> anyhow::Result<()> {
+    /// The next song goes at once; each one behind it waits a random pause before it starts
+    /// (see `prefetch_delay`), so a set never goes out to YouTube as one burst.
+    async fn prefetch_ahead(&self, songs: Vec<PrefetchSong>) -> anyhow::Result<()> {
         // One at a time, and only the newest ask does any work: two asks close together
         // (a song starting while another's set is still coming) would otherwise fetch the
         // same songs twice — or, serialised, make the newer set wait for the older one's
@@ -2512,22 +2623,30 @@ impl Backend {
         let superseded = || self.prefetch_ask.load(Ordering::Relaxed) != ask;
         // The staged song is in the set but not fetched here: resolving it would wait on
         // the song version gapless is already resolving it with.
-        let staged_id: Option<String> = if only_staged {
-            self.staged.lock().unwrap().as_ref().map(|(_, id, _)| id.clone())
-        } else {
-            None
-        };
+        let staged_slot = self.staged.lock().unwrap().as_ref().map(|(_, id, _)| id.clone());
         // Resolved here, so playing them doesn't wait for it, in parallel (one slow song
         // mustn't hold the rest of the set), and so the set kept below is the one that
-        // will be played. `wanted` is the resolved set; `listed` is what the queue asked
-        // for, kept so a song can be tried as listed when its version isn't found.
-        let resolved: Vec<(String, String)> = {
+        // will be played. `resolved` is the id that will open; `listed` is what the queue
+        // asked for, kept so a song can be tried as listed when its version isn't found.
+        let resolved: Vec<ResolvedPrefetch> = {
             let mut futs = Vec::with_capacity(songs.len());
-            for (id, song_of) in songs {
+            for item in songs {
                 let this = self.clone();
+                let staged_slot = staged_slot.clone();
                 futs.push(async move {
-                    let resolved = this.song_version(&id, song_of.as_ref(), PREFETCH_SONG_WAIT).await;
-                    (resolved.map(|s| s.id).unwrap_or_else(|| id.clone()), id)
+                    if item.staged {
+                        return ResolvedPrefetch {
+                            resolved: staged_slot.unwrap_or_else(|| item.id.clone()),
+                            listed: item.id,
+                            staged: true,
+                        };
+                    }
+                    let resolved = this.song_version(&item.id, item.song_of.as_ref(), PREFETCH_SONG_WAIT).await;
+                    ResolvedPrefetch {
+                        resolved: resolved.map(|s| s.id).unwrap_or_else(|| item.id.clone()),
+                        listed: item.id,
+                        staged: false,
+                    }
                 });
             }
             let mut out = Vec::with_capacity(futs.len());
@@ -2540,16 +2659,15 @@ impl Backend {
             return Ok(());
         }
         let keep = crate::stream_cache::prefetch_count();
+        // Keep either id of every song in the set: an entry may have been kept under the
+        // listed id when its version's stream didn't open.
         let mut wanted: Vec<String> = Vec::new();
-        for (resolved_id, _listed) in &resolved {
-            if !wanted.contains(resolved_id) {
-                wanted.push(resolved_id.clone());
+        for r in &resolved {
+            for id in [&r.resolved, &r.listed] {
+                if !wanted.contains(id) {
+                    wanted.push(id.clone());
+                }
             }
-        }
-        if let Some(staged) = &staged_id
-            && !wanted.contains(staged)
-        {
-            wanted.insert(0, staged.clone());
         }
         // Nothing plays next (Repeat One, or a queue not laid out yet): what's ready stays
         // ready, for when something does.
@@ -2591,33 +2709,53 @@ impl Backend {
         if superseded() {
             return Ok(());
         }
-        // Fetch what's missing, nearest first. A failed stream's slot is freed rather than
-        // held: the next ask (next song, next edit of the queue) tries it again, and its
-        // neighbours don't wait on it.
-        let mut slot_budget = keep + usize::from(staged_id.is_some());
-        for (resolved_id, listed) in &resolved {
+        // Fetch what's missing, in queue order. The next song starts at once; the ones
+        // behind it wait a random pause, and each finishes before the next starts, so a
+        // slow song doesn't end up racing the rest and the set never bursts. A failed
+        // stream's slot is freed rather than held: the next ask (next song, next edit of
+        // the queue) tries it again, and its neighbours don't wait on it.
+        let max_slots = keep + usize::from(resolved.iter().any(|r| r.staged));
+        let mut slot_budget = max_slots;
+        for (ahead, r) in resolved.iter().enumerate() {
             if superseded() {
                 return Ok(());
             }
-            if Some(resolved_id) == staged_id.as_ref() {
+            if r.staged {
                 continue;
             }
             if slot_budget == 0 {
                 break;
             }
-            // Already this song's, whole or still coming: nothing to do.
-            let ready = {
+            // Already this song's, whole or still coming: nothing to do, and no pause for
+            // a song that needs no network. A download still on its way from an earlier ask
+            // finishes before the next song starts, so one song has the bandwidth.
+            let existing = {
                 let kept = self.prefetched.lock().unwrap();
-                kept.iter().any(|(kept, s)| kept == resolved_id && s.error().is_none())
+                kept.iter()
+                    .find(|(kept, s)| (kept == &r.resolved || kept == &r.listed) && s.error().is_none())
+                    .map(|(_, s)| s.clone())
             };
-            if ready {
+            if let Some(existing) = existing {
                 slot_budget -= 1;
+                if !Self::landed(&existing) && !wait_download(&existing, &superseded).await {
+                    return Ok(());
+                }
                 continue;
+            }
+            if ahead >= 1 {
+                let delay = prefetch_delay(ahead);
+                if !sleep_unless(delay, &superseded).await {
+                    return Ok(());
+                }
+                if superseded() {
+                    return Ok(());
+                }
             }
             // Untried as listed, and no longer usable as resolved: both are tried, so a
             // version that won't open doesn't cost the song its place.
             let mut tried: Vec<&str> = Vec::new();
-            for id in [resolved_id.as_str(), listed.as_str()] {
+            let mut started: Option<Arc<Shared>> = None;
+            for id in [r.resolved.as_str(), r.listed.as_str()] {
                 if tried.contains(&id) {
                     continue;
                 }
@@ -2647,8 +2785,9 @@ impl Backend {
                     !same
                 });
                 log::debug!("prefetch {id}");
-                kept.push((id.to_owned(), shared));
+                kept.push((id.to_owned(), shared.clone()));
                 slot_budget = slot_budget.saturating_sub(1);
+                started = Some(shared);
                 break;
             }
             // Free slots that failed: the next ask refills from the queue's head.
@@ -2656,10 +2795,17 @@ impl Backend {
                 let mut kept = self.prefetched.lock().unwrap();
                 kept.retain(|(_, s)| s.error().is_none());
             }
-            while self.prefetched.lock().unwrap().len() > keep + usize::from(staged_id.is_some()) {
+            while self.prefetched.lock().unwrap().len() > max_slots {
                 let mut kept = self.prefetched.lock().unwrap();
                 let (_, old) = kept.remove(0);
                 old.cancel();
+            }
+            // Wait for this song's download before the next one goes out: the bandwidth
+            // stays with one song, and the pause to the next is measured after it's in.
+            if let Some(shared) = started
+                && !wait_download(&shared, &superseded).await
+            {
+                return Ok(());
             }
         }
         Ok(())
@@ -2699,6 +2845,7 @@ impl Backend {
             self.wake();
         }
         let mut kept = 0usize;
+        let mut before_rest = liked_rest_after();
         for id in &ids {
             // Turned off while this ran: what's kept stays, the rest waits for the next run.
             if !crate::stream_cache::prefs().idle_liked {
@@ -2709,15 +2856,46 @@ impl Backend {
             }
             // Playback first: the song playing and the ones fetched ahead of it, whole.
             self.until_playback_rests().await;
+            if !crate::stream_cache::prefs().idle_liked {
+                break;
+            }
             // One of them may have been kept, or started playing, while this waited.
             if crate::stream_cache::has(self.data_dir(), id) {
                 continue;
             }
+            // A random pause before every song, so a long list never goes out as steady
+            // traffic; longer still every so many songs.
+            if !sleep_liked(liked_gap()).await {
+                break;
+            }
+            // Playback may have started during the pause.
+            self.until_playback_rests().await;
+            if !crate::stream_cache::prefs().idle_liked {
+                break;
+            }
+            if crate::stream_cache::has(self.data_dir(), id) {
+                continue;
+            }
             // Fetched whole, the way a prefetch is: the download task keeps it on disk.
-            let Ok(found) = self.find_stream(id).await else { continue };
+            let found = match self.find_stream(id).await {
+                Ok(found) => found,
+                Err(e) => {
+                    log::debug!("liked songs cache: {id} not fetched: {e:#}");
+                    continue;
+                }
+            };
             let shared = self.start_stream(id, found, true);
             shared.finished().await;
-            kept += 1;
+            if shared.error().is_none() {
+                kept += 1;
+            }
+            before_rest = before_rest.saturating_sub(1);
+            if before_rest == 0 {
+                if !sleep_liked(liked_rest()).await {
+                    break;
+                }
+                before_rest = liked_rest_after();
+            }
         }
         log::info!("liked songs cache: {kept} of {total} fetched");
         Ok(())
@@ -2728,6 +2906,9 @@ impl Backend {
     async fn until_playback_rests(&self) {
         const STEP: std::time::Duration = std::time::Duration::from_secs(1);
         while !self.playback_rests() {
+            if !crate::stream_cache::prefs().idle_liked {
+                return;
+            }
             tokio::time::sleep(STEP).await;
         }
     }
@@ -2750,10 +2931,14 @@ impl Backend {
         s.is_complete() || s.error().is_some()
     }
 
-    /// Whether nothing is downloading for playback: the song playing has all its bytes in,
-    /// and so has each song fetched ahead of it. A file long enough to be windowed never is
-    /// while it plays: the run waits for the next song, then.
+    /// Whether nothing is downloading for playback: no prefetch run going (one pausing
+    /// between the songs behind the next still counts as going), the song playing has all
+    /// its bytes in, and so has each song fetched ahead of it. A file long enough to be
+    /// windowed never is while it plays: the run waits for the next song, then.
     fn playback_rests(&self) -> bool {
+        if self.prefetching.try_lock().is_err() {
+            return false;
+        }
         let playing = {
             let current = self.current.lock().unwrap();
             current.as_ref().is_none_or(|(_, s)| Self::landed(s))
@@ -4953,5 +5138,35 @@ mod download_source_tests {
         assert_eq!(kept.iter().map(|(id, _)| id.as_str()).collect::<Vec<_>>(), ["b", "c"]);
         // The one kept back stays as it was, ready to play.
         assert!(kept.iter().all(|(_, s)| s.is_complete()));
+    }
+
+    /// The next song goes at once; the songs behind it wait a random pause that grows with
+    /// the distance, never zero.
+    #[test]
+    fn songs_behind_the_next_wait_their_turn() {
+        assert_eq!(prefetch_delay_bounds(0), (0, 0));
+        assert!(prefetch_delay(0).is_zero());
+        let mut last_lo = 0;
+        for ahead in 1..=6 {
+            let (lo, hi) = prefetch_delay_bounds(ahead);
+            assert!(lo > last_lo, "ahead {ahead}");
+            last_lo = lo;
+            assert!(hi > lo, "ahead {ahead}");
+            let d = prefetch_delay(ahead).as_millis() as u64;
+            assert!((lo..=hi).contains(&d), "ahead {ahead}: {d} not in {lo}..={hi}");
+        }
+    }
+
+    /// The liked songs' pauses stay in their ranges: short between songs, long every few.
+    #[test]
+    fn liked_delays_stay_in_their_ranges() {
+        for _ in 0..20 {
+            let gap = liked_gap().as_millis() as u64;
+            assert!((15_000..=40_000).contains(&gap), "{gap}");
+            let rest = liked_rest().as_millis() as u64;
+            assert!((120_000..=300_000).contains(&rest), "{rest}");
+            let n = liked_rest_after();
+            assert!((6..=10).contains(&n), "{n}");
+        }
     }
 }

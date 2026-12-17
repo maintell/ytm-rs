@@ -1217,26 +1217,21 @@ impl App {
         // The songs after this one are sent as one set: the queue may have changed since
         // the last turn (a skip, autoplay's songs), and the ones fetched for the queue it
         // had are of no use to this one. The staged one (gapless's next, already opening)
-        // counts as the first of them but isn't fetched again: it's the backend's to keep.
+        // stays in the set flagged: it counts as the next song, is fetched by gapless, not
+        // again here.
         let want = crate::stream_cache::prefetch_count();
-        let upcoming = self.queue.upcoming_n_filtered(want, &self.hidden_tracks);
-        let mut songs = Vec::new();
-        for (at, t) in upcoming.iter().enumerate() {
-            let is_staged = at == 0 && self.staged.as_ref().is_some_and(|s| s.track.id == t.id);
-            if is_staged {
-                continue;
-            }
-            songs.push((t.id.clone(), self.song_of(t)));
-        }
-        // Even with the staged one skipped the set is sent, so the backend can drop
-        // what the queue no longer plays next.
-        if songs.is_empty() && self.staged.is_some() {
-            songs.push((String::new(), None));
-            self.backend.request(Req::Prefetch { songs, only_staged: true });
-            return;
-        }
+        let songs: Vec<backend::PrefetchSong> = self
+            .queue
+            .upcoming_n_filtered(want, &self.hidden_tracks)
+            .into_iter()
+            .map(|t| backend::PrefetchSong {
+                id: t.id.clone(),
+                song_of: self.song_of(t),
+                staged: self.staged.as_ref().is_some_and(|s| s.track.id == t.id),
+            })
+            .collect();
         if !songs.is_empty() {
-            self.backend.request(Req::Prefetch { songs, only_staged: false });
+            self.backend.request(Req::Prefetch { songs });
         }
     }
 
