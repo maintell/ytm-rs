@@ -40,7 +40,10 @@ pub struct Api {
     /// Through a proxy, where it connects from was checked this run (a cached visitor
     /// ID may be from another address), and whether YouTube Music is offered there.
     checked: std::sync::atomic::AtomicBool,
-    unavailable: std::sync::atomic::AtomicBool,
+    /// When music.youtube.com last answered "not available in your area" (unix secs; 0:
+    /// not lately). Held for [`UNAVAILABLE_HOLD`], then the page is read again: YouTube
+    /// serves that stub now and then to an address that otherwise gets the full page.
+    unavailable_at: std::sync::atomic::AtomicU64,
     /// When reading the page last failed (unix seconds): offline, every call would
     /// otherwise fetch it again first.
     failed_at: std::sync::atomic::AtomicU64,
@@ -66,6 +69,26 @@ pub struct Api {
 #[derive(Debug)]
 struct Unavailable;
 
+/// How long an "unavailable in your area" answer holds before the page is read again:
+/// YouTube serves that stub now and then to an address that otherwise gets the full
+/// page, and one such answer mustn't cut every request off for the rest of the session.
+const UNAVAILABLE_HOLD: u64 = 30;
+
+/// Whether the cached client version and visitor ID should be read from the site again:
+/// never read, asked `fresh`, `refresh` seconds old, no visitor ID, a proxy whose exit
+/// wasn't checked this run, or the last read was answered "not available in your area"
+/// at least `UNAVAILABLE_HOLD` ago (that stub comes and goes, so it's tried again rather
+/// than trusted for good).
+fn web_stale(now: u64, at: Option<u64>, refresh: u64, fresh: bool, visitor_empty: bool, unchecked: bool, unavailable_at: Option<u64>) -> bool {
+    if unchecked || fresh || visitor_empty {
+        return true;
+    }
+    if unavailable_at.is_some_and(|t| now.saturating_sub(t) >= UNAVAILABLE_HOLD) {
+        return true;
+    }
+    at.is_none_or(|at| now.saturating_sub(at) > refresh)
+}
+
 impl std::fmt::Display for Unavailable {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(crate::tr!("backend-proxy-region"))
@@ -85,7 +108,7 @@ impl Api {
             epoch: Default::default(),
             tz: local_tz(),
             checked: Default::default(),
-            unavailable: Default::default(),
+            unavailable_at: Default::default(),
             failed_at: Default::default(),
             signed_out: Default::default(),
             paused_until: Default::default(),
@@ -269,7 +292,8 @@ impl Api {
         // Tor changes exit every ten minutes or so, so check about as often there.
         let refresh = if crate::proxy::can_switch_exit() { 9 * 60 } else { REFRESH.as_secs() };
         let unchecked = crate::proxy::active().resolve().is_some() && !self.checked.load(Relaxed);
-        let stale = unchecked || slot.as_ref().is_none_or(|w| fresh || now.saturating_sub(w.at) > refresh || w.visitor_data.is_empty());
+        let held = self.unavailable_at.load(Relaxed);
+        let stale = web_stale(now, slot.as_ref().map(|w| w.at), refresh, fresh, slot.as_ref().is_none_or(|w| w.visitor_data.is_empty()), unchecked, (held != 0).then_some(held));
         let backing_off = now.saturating_sub(self.failed_at.load(Relaxed)) < 30;
         if stale && !(backing_off && !unchecked) {
             let mut switched = false;
@@ -278,7 +302,7 @@ impl Api {
                     Ok(w) => {
                         let _ = std::fs::write(&self.file, serde_json::to_vec(&w).unwrap_or_default());
                         *slot = Some(w);
-                        self.unavailable.store(false, Relaxed);
+                        self.unavailable_at.store(0, Relaxed);
                     }
                     Err(e) if e.is::<Unavailable>() => {
                         // Once per check: a working exit that fails again right away won't be fixed by more.
@@ -286,7 +310,7 @@ impl Api {
                             continue;
                         }
                         log::warn!("{e}");
-                        self.unavailable.store(true, Relaxed);
+                        self.unavailable_at.store(now, Relaxed);
                     }
                     Err(e) => {
                         log::warn!("couldn't read music.youtube.com: {e:#}");
@@ -328,6 +352,14 @@ impl Api {
             .to_owned();
         log::info!("music.youtube.com client {version}");
         Ok(Web { version, visitor_data, at: crate::unix_secs() })
+    }
+
+    /// Whether YouTube Music said it isn't offered where this connects from, and that
+    /// answer still holds: it's let go after [`UNAVAILABLE_HOLD`], when the page is read
+    /// again (one stray stub mustn't cut every request off for the rest of the session).
+    fn unavailable(&self) -> bool {
+        let at = self.unavailable_at.load(Relaxed);
+        at != 0 && crate::unix_secs().saturating_sub(at) < UNAVAILABLE_HOLD
     }
 
     /// An anonymous visitor ID (the visionOS player needs one too).
@@ -459,7 +491,7 @@ impl Api {
         if let Some(v) = account.and_then(|a| a.visitor_data.clone()) {
             web.visitor_data = v;
         }
-        anyhow::ensure!(!self.unavailable.load(Relaxed), Unavailable);
+        anyhow::ensure!(!self.unavailable(), Unavailable);
         let mut payload = body.clone();
         // Settings › Song info, unless the request names its own (`call_in_english`).
         let shared = self.locale();
@@ -533,7 +565,7 @@ impl Api {
     pub async fn call_youtube_signed_in(&self, endpoint: &str, mut body: Value) -> anyhow::Result<Value> {
         const YOUTUBE: &str = "https://www.youtube.com";
         const VERSION: &str = "2.20251120.01.00";
-        anyhow::ensure!(!self.unavailable.load(Relaxed), Unavailable);
+        anyhow::ensure!(!self.unavailable(), Unavailable);
         self.wait_if_paused().await;
         self.take_in_replaced();
         let account = self.account().ok_or_else(|| anyhow::anyhow!("sign in first"))?;
@@ -778,6 +810,21 @@ mod tests {
         assert!(!session_refused(&api(400)));
         assert!(!session_refused(&api(500)));
         assert!(!session_refused(&anyhow::anyhow!("YouTube Music returned an empty artist page")));
+    }
+
+    #[test]
+    fn an_unavailable_answer_is_let_go_after_a_while() {
+        // Read again when the last "not available in your area" is old enough: the stub
+        // comes and goes, and holding it for the session cut every request off.
+        let now = 1_000_000;
+        assert!(!web_stale(now, Some(now - 10), 86_400, false, false, false, Some(now - 10)));
+        assert!(web_stale(now, Some(now - 10), 86_400, false, false, false, Some(now - UNAVAILABLE_HOLD)));
+        // A clean read still follows the usual rules: a day old, fresh asked, no visitor ID.
+        assert!(!web_stale(now, Some(now - 10), 86_400, false, false, false, None));
+        assert!(web_stale(now, Some(now - 86_401), 86_400, false, false, false, None));
+        assert!(web_stale(now, Some(now - 10), 86_400, true, false, false, None));
+        assert!(web_stale(now, Some(now - 10), 86_400, false, true, false, None));
+        assert!(web_stale(now, None, 86_400, false, false, false, None));
     }
 
     #[test]
