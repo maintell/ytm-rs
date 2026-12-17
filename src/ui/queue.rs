@@ -524,10 +524,10 @@ impl Queue {
         entry.map(|e| &e.track)
     }
 
-    /// The next `n` songs that would really play next: on Repeat All the wrap comes back
-    /// to the song playing itself once (it's the queue's last new song, not a repeat of
-    /// the current one), never a hidden or hidden-explicit one (those are skipped at the
-    /// song's end), and the same song twice in the queue only once.
+    /// The next `n` songs that would really play next: on Repeat All the walk stops at the
+    /// song playing, never a hidden or hidden-explicit one (those are skipped at the song's
+    /// end), and the same song twice in the queue only once. A queue of just the playing
+    /// song (a radio's seed, while its songs are on their way) has nothing ahead of it.
     pub fn upcoming_n_filtered(&self, n: usize, hidden: &std::collections::HashSet<String>) -> Vec<&Track> {
         let Some(i) = self.index else { return Vec::new() };
         if self.repeat == Repeat::One || self.entries.is_empty() {
@@ -537,7 +537,8 @@ impl Queue {
         let seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
         let mut seen = seen;
         let skipped_explicit_only = self.hide_explicit;
-        for k in 1.. {
+        // At most one walk of the queue: every ask with a way out ends before that.
+        for k in 1..=self.entries.len() {
             if out.len() >= n {
                 break;
             }
@@ -550,8 +551,9 @@ impl Queue {
             };
             let track = &self.entries[at].track;
             // On Repeat All the walk wraps to the song playing itself: it isn't a new
-            // song to fetch ahead, and it's the last place a set would look.
-            if self.repeat == Repeat::All && k > 1 && self.entries.len() > 1 && at == i {
+            // song to fetch ahead, and it's the last place a set would look. A queue of
+            // one song (the radio's seed) wraps at once, rather than round it for ever.
+            if self.repeat == Repeat::All && at == i {
                 break;
             }
             if hidden.contains(&track.id) || (skipped_explicit_only && track.explicit) {
@@ -1936,5 +1938,30 @@ mod tests {
         let q = queue(&["a", "b"], 1, Repeat::All);
         assert_eq!(q.gapless_next(false, &hidden(&[])).map(|t| t.id.as_str()), Some("a"));
         assert!(q.gapless_next(false, &hidden(&["a"])).is_none());
+    }
+
+    fn ahead(q: &Queue, n: usize, hide: &[&str]) -> Vec<String> {
+        q.upcoming_n_filtered(n, &hidden(hide)).iter().map(|t| t.id.clone()).collect()
+    }
+
+    #[test]
+    fn the_songs_fetched_ahead_stop_at_the_wrap_and_the_end() {
+        // A radio's seed, before its songs come: the queue is just the song playing, on the
+        // repeat it persisted with. There is nothing ahead of it, and the walk ends (it
+        // went round the one song for ever on the UI's thread, freezing the window).
+        assert_eq!(ahead(&queue(&["a"], 0, Repeat::All), 5, &[]), Vec::<String>::new());
+        assert_eq!(ahead(&queue(&["a"], 0, Repeat::Off), 5, &[]), Vec::<String>::new());
+        assert_eq!(ahead(&queue(&["a"], 0, Repeat::One), 5, &[]), Vec::<String>::new());
+        // Repeat All: the songs after the playing one, stopping at the wrap (the song
+        // playing isn't fetched again), at most `n` of them.
+        assert_eq!(ahead(&queue(&["a", "b", "c"], 0, Repeat::All), 5, &[]), vec!["b".to_owned(), "c".to_owned()]);
+        assert_eq!(ahead(&queue(&["a", "b", "c"], 1, Repeat::All), 2, &[]), vec!["c".to_owned(), "a".to_owned()]);
+        assert_eq!(ahead(&queue(&["a", "b", "c"], 2, Repeat::All), 5, &[]), vec!["a".to_owned(), "b".to_owned()]);
+        // Hidden and explicit-hidden songs are left out; a song the queue has twice once.
+        assert_eq!(ahead(&queue(&["a", "b", "c", "b", "d"], 0, Repeat::Off), 5, &["c"]), vec!["b".to_owned(), "d".to_owned()]);
+        let mut q = queue(&["a", "b", "c"], 0, Repeat::Off);
+        q.entries[1].track.explicit = true;
+        q.hide_explicit = true;
+        assert_eq!(ahead(&q, 5, &[]), vec!["c".to_owned()]);
     }
 }
