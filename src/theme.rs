@@ -1440,14 +1440,27 @@ fn scan_fonts() -> Vec<SysFamily> {
     families.into_values().collect()
 }
 
+/// The `wght` target for each of the app's five UI weights, in `family()`'s order:
+/// regular, semibold, bold, medium, light. A variable font gets the closest it can
+/// along its axis, so semibold is 600 rather than a static font's only-bold fallback.
+const WEIGHT_TARGETS: [f32; 5] = [400.0, 600.0, 750.0, 500.0, 250.0];
+
 /// The closest face to each of the three weights the app draws: regular, semibold, and
 /// bold, leaning to 700 over 900 where a family has both.
 fn choose_faces(family: &SysFamily) -> Option<[Face; 5]> {
     let mut faces = Vec::new();
-    for target in [400.0, 600.0, 750.0, 500.0, 250.0] {
+    for target in WEIGHT_TARGETS {
         faces.push(face_near(family, target)?);
     }
     faces.try_into().ok()
+}
+
+/// The `wght` axis range of a variable font, if it has that axis.
+fn wght_axis(bytes: &[u8], index: u32) -> Option<(f32, f32)> {
+    use skrifa::MetadataProvider;
+    let font = skrifa::FontRef::from_index(bytes, index).ok()?;
+    let axis = font.axes().iter().find(|a| a.tag() == skrifa::Tag::new(b"wght"))?;
+    Some((axis.min_value(), axis.max_value()))
 }
 
 /// The face in a family that comes closest to this weight.
@@ -1513,6 +1526,12 @@ fn load_installed(all: &[SysFamily], name: String) -> Option<Chosen> {
 // 20 MB CJK collection costs only the glyph pages actually drawn.
 #[cfg(windows)]
 const WIN_JA: (&str, u32) = ("C:\\Windows\\Fonts\\YuGothM.ttc", 0);
+/// Noto Sans SC / TC (variable, weights 100–900), when installed: Chinese gets a
+/// real semibold instead of YaHei's / JhengHei's bold standing in for it.
+#[cfg(windows)]
+const WIN_ZH_CN_NOTO: (&str, u32) = ("C:\\Windows\\Fonts\\NotoSansSC-VF.ttf", 0);
+#[cfg(windows)]
+const WIN_ZH_TW_NOTO: (&str, u32) = ("C:\\Windows\\Fonts\\NotoSansTC-VF.ttf", 0);
 #[cfg(windows)]
 const WIN_ZH_CN: (&str, u32) = ("C:\\Windows\\Fonts\\msyh.ttc", 0);
 #[cfg(windows)]
@@ -1521,19 +1540,20 @@ const WIN_ZH_TW: (&str, u32) = ("C:\\Windows\\Fonts\\msjh.ttc", 0);
 const WIN_KO: (&str, u32) = ("C:\\Windows\\Fonts\\malgun.ttf", 0);
 
 #[cfg(windows)]
-fn cjk_order(locale: &str) -> Option<[(&'static str, u32); 4]> {
+fn cjk_order(locale: &str) -> Option<Vec<(&'static str, u32)>> {
     let lower = locale.to_ascii_lowercase();
     let tag = lower.as_str();
-    // Traditional Chinese (Taiwan, Hong Kong, Macau) uses Microsoft JhengHei before Simplified;
-    // Simplified Chinese uses Microsoft YaHei; Japanese and Korean prefer Yu Gothic / Malgun Gothic.
+    // Traditional Chinese (Taiwan, Hong Kong, Macau) uses Noto Sans TC when installed, then
+    // Microsoft JhengHei; Simplified Chinese uses Noto Sans SC when installed, then Microsoft
+    // YaHei; Japanese and Korean prefer Yu Gothic / Malgun Gothic.
     if tag.starts_with("zh-tw") || tag.starts_with("zh-hk") || tag.starts_with("zh-mo") || tag.starts_with("zh-hant") {
-        Some([WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO])
+        Some(vec![WIN_ZH_TW_NOTO, WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO])
     } else if tag == "zh" || tag.starts_with("zh-") {
-        Some([WIN_ZH_CN, WIN_ZH_TW, WIN_JA, WIN_KO])
+        Some(vec![WIN_ZH_CN_NOTO, WIN_ZH_CN, WIN_ZH_TW, WIN_JA, WIN_KO])
     } else if tag == "ja" || tag.starts_with("ja-") {
-        Some([WIN_JA, WIN_ZH_CN, WIN_ZH_TW, WIN_KO])
+        Some(vec![WIN_JA, WIN_ZH_CN, WIN_ZH_TW, WIN_KO])
     } else if tag == "ko" || tag.starts_with("ko-") {
-        Some([WIN_KO, WIN_JA, WIN_ZH_CN, WIN_ZH_TW])
+        Some(vec![WIN_KO, WIN_JA, WIN_ZH_CN, WIN_ZH_TW])
     } else {
         None
     }
@@ -1547,7 +1567,7 @@ fn cjk_order(locale: &str) -> Option<[(&'static str, u32); 4]> {
 fn windows_candidates() -> Vec<(&'static str, u32)> {
     let cjk = cjk_order(&crate::i18n::current())
         .or_else(|| sys_locale::get_locales().find_map(|l| cjk_order(&l)))
-        .unwrap_or([WIN_JA, WIN_ZH_CN, WIN_ZH_TW, WIN_KO]);
+        .unwrap_or_else(|| vec![WIN_JA, WIN_ZH_CN, WIN_ZH_TW, WIN_KO]);
     let mut out = vec![
         ("C:\\Windows\\Fonts\\segoeui.ttf", 0),  // Latin ext., Greek, Cyrillic, Arabic, Hebrew
         ("C:\\Windows\\Fonts\\seguisym.ttf", 0), // symbols, arrows, dingbats
@@ -1668,10 +1688,8 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
     defs.families.insert(FontFamily::Name("icons".into()), vec!["lucide".to_owned()]);
 
     // Mapped once for the life of the process, however often fonts are installed:
-    // the fallback list at each weight.
-    type Fallbacks = [Vec<(String, Face)>; 3];
-    // Medium and Light use the fallbacks' regular faces.
-    let fallback_w = |w: usize| if w > 2 { 0 } else { w };
+    // the fallback list at each weight (regular, semibold, bold, medium, light).
+    type Fallbacks = [Vec<(String, Face)>; 5];
     static SYSTEM: std::sync::OnceLock<Fallbacks> = std::sync::OnceLock::new();
     let system = SYSTEM.get_or_init(|| {
         #[cfg(windows)]
@@ -1684,8 +1702,15 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
                 .copied()
                 .chain(COLOR_EMOJI.iter().map(|&path| (path, 0)))
                 .filter_map(|(path, index)| {
-                    let heavy = (w > 0).then(|| HEAVIER.iter().find(|(base, _)| *base == path)).flatten().map(|(_, v)| v[w - 1]);
-                    let mapped = |(p, i): (&str, u32)| map(p).map(|bytes| (format!("sys:{p}#{i}"), Face { bytes, index: i, wght: None, opsz: None }));
+                    // Static fallbacks have a semibold and a bold face listed; others stay regular.
+                    let heavy = matches!(w, 1 | 2).then(|| HEAVIER.iter().find(|(base, _)| *base == path)).flatten().map(|(_, v)| v[w - 1]);
+                    let mapped = |(p, i): (&str, u32)| {
+                        map(p).map(|bytes| {
+                            // A variable fallback (Noto Sans SC) is set to the weight asked of it.
+                            let wght = wght_axis(bytes, i).map(|(lo, hi)| WEIGHT_TARGETS[w].clamp(lo, hi));
+                            (format!("sys:{p}#{i}"), Face { bytes, index: i, wght, opsz: None })
+                        })
+                    };
                     heavy.and_then(mapped).or_else(|| mapped((path, index)))
                 })
                 .collect()
@@ -1704,7 +1729,7 @@ pub fn install_fonts(ctx: &egui::Context, ui_font: &str, others: &[&str]) {
             defs.font_data.insert(name.clone(), Arc::new(font_data(*face, 0.0)));
             let mut chain = vec![name.clone()];
             let inter = (*key != "inter").then(|| ("inter".to_owned(), Face::of(INTER[w])));
-            for (fallback, f) in inter.iter().chain(&system[fallback_w(w)]) {
+            for (fallback, f) in inter.iter().chain(&system[w]) {
                 let Some((asc_f, h_f)) = em_metrics(f.bytes, f.index) else { continue };
                 let shift = asc_p - (asc_f + 0.5 * (h_p - h_f));
                 let id = format!("{fallback}-{w}@{key}");
@@ -2111,14 +2136,27 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_cjk_fallback_prefers_the_active_scripts_font() {
-        assert_eq!(cjk_order("zh-CN"), Some([WIN_ZH_CN, WIN_ZH_TW, WIN_JA, WIN_KO]));
-        assert_eq!(cjk_order("zh-Hans-CN"), Some([WIN_ZH_CN, WIN_ZH_TW, WIN_JA, WIN_KO]));
-        assert_eq!(cjk_order("zh-TW"), Some([WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO]));
-        assert_eq!(cjk_order("zh-HK"), Some([WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO]));
-        assert_eq!(cjk_order("zh-Hant"), Some([WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO]));
-        assert_eq!(cjk_order("ja-JP"), Some([WIN_JA, WIN_ZH_CN, WIN_ZH_TW, WIN_KO]));
-        assert_eq!(cjk_order("ko-KR"), Some([WIN_KO, WIN_JA, WIN_ZH_CN, WIN_ZH_TW]));
+        assert_eq!(cjk_order("zh-CN"), Some(vec![WIN_ZH_CN_NOTO, WIN_ZH_CN, WIN_ZH_TW, WIN_JA, WIN_KO]));
+        assert_eq!(cjk_order("zh-Hans-CN"), Some(vec![WIN_ZH_CN_NOTO, WIN_ZH_CN, WIN_ZH_TW, WIN_JA, WIN_KO]));
+        assert_eq!(cjk_order("zh-TW"), Some(vec![WIN_ZH_TW_NOTO, WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO]));
+        assert_eq!(cjk_order("zh-HK"), Some(vec![WIN_ZH_TW_NOTO, WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO]));
+        assert_eq!(cjk_order("zh-Hant"), Some(vec![WIN_ZH_TW_NOTO, WIN_ZH_TW, WIN_ZH_CN, WIN_JA, WIN_KO]));
+        assert_eq!(cjk_order("ja-JP"), Some(vec![WIN_JA, WIN_ZH_CN, WIN_ZH_TW, WIN_KO]));
+        assert_eq!(cjk_order("ko-KR"), Some(vec![WIN_KO, WIN_JA, WIN_ZH_CN, WIN_ZH_TW]));
         assert_eq!(cjk_order("en-US"), None);
+    }
+
+    #[test]
+    fn variable_weights_follow_the_apps_weights() {
+        // Inter is static: no wght axis even though the file name says Regular.
+        assert_eq!(wght_axis(INTER[0], 0), None);
+        // A variable font, when installed (Noto Sans SC), spans 100–900.
+        #[cfg(windows)]
+        if let Some(bytes) = map(WIN_ZH_CN_NOTO.0) {
+            let (lo, hi) = wght_axis(bytes, WIN_ZH_CN_NOTO.1).expect("Noto Sans SC has a wght axis");
+            assert!((lo..=hi).contains(&WEIGHT_TARGETS[0]) && (lo..=hi).contains(&WEIGHT_TARGETS[2]), "{lo}..{hi}");
+            assert_eq!(WEIGHT_TARGETS[1].clamp(lo, hi), 600.0, "semibold is a real 600, not bold");
+        }
     }
 
     /// The font atlas stays 4096 wide on a GPU that allows 16384, so it can't grow
