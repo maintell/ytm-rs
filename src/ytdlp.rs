@@ -310,8 +310,8 @@ fn runtime_failed(e: &anyhow::Error) -> bool {
 }
 
 /// `version`: the binary's own (`version_of`). `runtime`: a JavaScript runtime yt-dlp is
-/// told about (`node:<path>`, `quickjs:<path>`) when there's no Node or Deno on the `PATH`
-/// for it to find.
+/// told about (`node:<path>`, `quickjs:<path>`), enabled alone when there's no Node or
+/// Deno on the `PATH` for it to find, or to replace a runtime that failed.
 fn run(bin: &Path, version: Option<&str>, runtime: Option<&str>, data_dir: &Path, video_id: &str, cookie: &str, format: Format) -> anyhow::Result<Stream> {
     struct Remove<'a>(&'a Path);
     impl Drop for Remove<'_> {
@@ -346,10 +346,20 @@ fn run(bin: &Path, version: Option<&str>, runtime: Option<&str>, data_dir: &Path
     let mut cmd = Command::new(bin);
     let selector = selector(format);
     cmd.args(["--extractor-args", &extractor_args(format, version)]);
+    // yt-dlp picks the highest-priority enabled runtime that's available (deno, node,
+    // quickjs, bun), so an explicit one must be the only one enabled: a broken node on
+    // the PATH would otherwise win over QuickJS however the request was retried.
+    match runtime {
+        Some(r) => {
+            cmd.args(["--no-js-runtimes", "--js-runtimes", r]);
+        }
+        None => {
+            cmd.args(["--js-runtimes", "node"]);
+        }
+    }
     // No colours, even if its own config asks for them: `warnings` reads its stderr.
-    cmd.args(["--js-runtimes", "node", "--no-playlist", "--no-cache-dir", "--color", "never", "-f", &selector, "-j", "--cookies"])
+    cmd.args(["--no-playlist", "--no-cache-dir", "--color", "never", "-f", &selector, "-j", "--cookies"])
         .arg(&jar)
-        .args(runtime.into_iter().flat_map(|r| ["--js-runtimes", r]))
         .args(crate::proxy::ytdlp_args())
         .arg(format!("https://music.youtube.com/watch?v={video_id}"));
     crate::proxy::ytdlp_env(&mut cmd);
