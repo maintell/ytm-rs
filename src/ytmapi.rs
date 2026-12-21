@@ -205,7 +205,17 @@ impl Api {
         self.take_in_replaced();
         let account = self.account().unwrap_or(account);
         self.rotated_at.store(now, Relaxed);
-        let set = account.rotate(&crate::proxy::http()).await?;
+        let set = match account.rotate(&crate::proxy::http()).await {
+            Ok(set) => set,
+            Err(e) => {
+                // Not rotated: let the next try come soon instead of a minute later.
+                self.rotated_at.store(0, Relaxed);
+                return Err(e);
+            }
+        };
+        if set.is_empty() {
+            log::info!("session cookie rotation answered with no Set-Cookie");
+        }
         self.keep(&account, set.iter().map(String::as_str));
         Ok(())
     }
@@ -623,6 +633,12 @@ impl Api {
             self.keep(&a, set_cookies.iter().map(String::as_str));
         }
         let html = resp.error_for_status()?.text().await?;
+        // A consent or "unusual traffic" page isn't a signed-out answer: it has no
+        // session in it, and signing out on one would throw away a good sign-in. Leave
+        // the check for a later one (they clear up).
+        if interstitial(&html) {
+            anyhow::bail!("YouTube showed a consent or 'unusual traffic' page instead of the account");
+        }
         anyhow::ensure!(html.contains("\"USER_SESSION_ID\":\""), NotSignedIn);
         // `datasyncId` is "<page>||<user>" for a brand channel and "<user>||" for the
         // account's own channel; requests for a brand channel name it in X-Goog-PageId.
@@ -640,6 +656,12 @@ impl Api {
         session.visitor_data = between(&html, "\"VISITOR_DATA\":\"", "\"").filter(|v| !v.is_empty()).map(str::to_owned);
         Ok(session)
     }
+}
+
+/// A page YouTube shows instead of the account: a consent screen, or its "unusual
+/// traffic" one. Neither says the cookies are signed out.
+fn interstitial(html: &str) -> bool {
+    html.contains("consent.youtube.com") || html.contains("Before you continue") || html.to_ascii_lowercase().contains("unusual traffic") || html.contains("\"/sorry/")
 }
 
 /// youtube.com, loaded with the cookies, didn't show a signed-in page.
@@ -813,8 +835,16 @@ mod tests {
     }
 
     #[test]
-    fn an_unavailable_answer_is_let_go_after_a_while() {
-        // Read again when the last "not available in your area" is old enough: the stub
+    fn a_consent_or_unusual_traffic_page_is_not_a_signed_out_answer() {
+        assert!(interstitial("<html><a href=\"https://consent.youtube.com/m?continue=...\"></a></html>"));
+        assert!(interstitial("<title>Before you continue to YouTube</title>"));
+        assert!(interstitial("<p>Our systems have detected unusual traffic from your computer network.</p>"));
+        assert!(interstitial("<a href=\"/sorry/index?continue=...\">"));
+        assert!(!interstitial("<html>\"USER_SESSION_ID\":\"abc\"</html>"));
+    }
+
+    #[test]
+    fn an_unavailable_answer_is_let_go_after_a_while() {        // Read again when the last "not available in your area" is old enough: the stub
         // comes and goes, and holding it for the session cut every request off.
         let now = 1_000_000;
         assert!(!web_stale(now, Some(now - 10), 86_400, false, false, false, Some(now - 10)));

@@ -102,14 +102,17 @@ pub async fn album_queue(http: &reqwest::Client, playlist_id: &str) -> anyhow::R
 }
 
 /// Opus (itag 251, about 130-160 kbps) when the song has it and `want` takes it, else AAC.
-pub async fn audio_stream(http: &reqwest::Client, solver: &crate::jsc::Solver, video_id: &str, visitor_data: &str, want: Want) -> anyhow::Result<Stream> {
+/// `signed_in`: the caller has an account whose web player can take the song; the
+/// anonymous web player is then not asked (its stream is cut off at about 1 MiB, and the
+/// signed-in one is tried next either way).
+pub async fn audio_stream(http: &reqwest::Client, solver: &crate::jsc::Solver, video_id: &str, visitor_data: &str, want: Want, signed_in: bool) -> anyhow::Result<Stream> {
     match player_with(http, video_id, visitor_data, &VISIONOS).await {
         Ok(resp) => pick_audio(&resp, video_id, want, "visionOS"),
         // A bot check refuses this client outright, and nothing in its request body
         // changes that (a PO token there is the web client's business). The web player is
         // the one YouTube still answers, and its stream needs the video's token to play
         // past about 1 MiB.
-        Err(e) if bot_check(&e) => {
+        Err(e) if bot_check(&e) && !signed_in => {
             log::info!("visionOS: {video_id} bot check; asking the web player instead");
             // The web client wants its own token in the request body, bound to the visitor
             // data that request carries; the video's goes on the stream URL.
@@ -138,7 +141,7 @@ fn bot_check(e: &anyhow::Error) -> bool {
 
 /// One PO token, bound to `binding`. Minting drives a browser view, so never on the
 /// async worker's own thread.
-async fn pot_for(binding: &str, what: &str) -> Option<String> {
+pub(crate) async fn pot_for(binding: &str, what: &str) -> Option<String> {
     if !crate::pot::available() {
         return None;
     }

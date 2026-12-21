@@ -217,18 +217,45 @@ pub async fn resolve(http: &reqwest::Client, data_dir: &Path, cookie: &str, vide
     };
     let data_dir = data_dir.to_owned();
     let (cookie, video_id) = (cookie.to_owned(), video_id.to_owned());
-    let mut s = tokio::task::spawn_blocking(move || {
-        let version = version_of(&bin);
-        let with = match runtime.as_deref() {
-            None if has_runtime() => "node or deno (PATH)",
-            None => "no runtime",
-            Some(r) if r.starts_with("node:") => "node (app)",
-            Some(_) => "quickjs",
-        };
-        log::info!("yt-dlp: {} with {with}", version.as_deref().unwrap_or("unknown version"));
-        run(&bin, version.as_deref(), runtime.as_deref(), &data_dir, &video_id, &cookie, format)
-    })
-    .await??;
+    // One run; called again with QuickJS when the JavaScript runtime on the PATH can't
+    // solve the player's challenges (a Node whose permission model refuses yt-dlp's
+    // loader, say), instead of leaving the song unplayable.
+    let attempt = |runtime: Option<String>| {
+        let bin = bin.clone();
+        let data_dir = data_dir.clone();
+        let cookie = cookie.clone();
+        let video_id = video_id.clone();
+        async move {
+            tokio::task::spawn_blocking(move || {
+                let version = version_of(&bin);
+                let with = match runtime.as_deref() {
+                    None if has_runtime() => "node or deno (PATH)",
+                    None => "no runtime",
+                    Some(r) if r.starts_with("node:") => "node (app)",
+                    Some(_) => "quickjs",
+                };
+                log::info!("yt-dlp: {} with {with}", version.as_deref().unwrap_or("unknown version"));
+                run(&bin, version.as_deref(), runtime.as_deref(), &data_dir, &video_id, &cookie, format)
+            })
+            .await?
+        }
+    };
+    let mut runtime = runtime;
+    let mut result = attempt(runtime.clone()).await;
+    if let Err(e) = &result {
+        let already_quickjs = runtime.as_deref().is_some_and(|r| r.starts_with("quickjs:"));
+        if !already_quickjs && runtime_failed(e) {
+            match ensure(http, &data_dir, QJS, QJS_REPO, QJS_ASSET, QJS_MAX_AGE).await {
+                Ok(p) => {
+                    log::info!("yt-dlp: its JavaScript runtime couldn't solve the player; trying QuickJS");
+                    runtime = Some(format!("quickjs:{}", p.display()));
+                    result = attempt(runtime.clone()).await;
+                }
+                Err(e) => log::warn!("yt-dlp: the JavaScript runtime failed and QuickJS couldn't be fetched: {e:#}"),
+            }
+        }
+    }
+    let mut s = result?;
     let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs_f64();
     let wait = wait_for(s.available_at, now)?;
     if !wait.is_zero() {
@@ -272,6 +299,14 @@ fn extractor_args(format: Format, version: Option<&str>) -> String {
         Format::File | Format::Opus => format!("youtube:player_js_variant={variant}"),
         Format::SafariHls => format!("youtube:player_client=web_safari;player_js_variant={variant}"),
     }
+}
+
+/// Whether yt-dlp's failure looks like its JavaScript runtime couldn't solve the
+/// player's challenges (the song's own unavailability, a network error and the like
+/// aren't worth another run with QuickJS).
+fn runtime_failed(e: &anyhow::Error) -> bool {
+    let line = format!("{e:#}");
+    line.contains("Requested format is not available") || line.contains("Error solving")
 }
 
 /// `version`: the binary's own (`version_of`). `runtime`: a JavaScript runtime yt-dlp is
@@ -490,6 +525,16 @@ fn solver_errors(stderr: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_broken_js_runtime_is_worth_another_run() {
+        // Node whose permission model refuses yt-dlp's loader, and the format it leaves.
+        assert!(runtime_failed(&anyhow::anyhow!("[jsc] Error solving 2 challenge requests using \"node\" provider")));
+        assert!(runtime_failed(&anyhow::anyhow!("[youtube] abc: Requested format is not available. Use --list-formats")));
+        // The song itself, or the network: QuickJS changes neither.
+        assert!(!runtime_failed(&anyhow::anyhow!("[youtube] abc: Video unavailable")));
+        assert!(!runtime_failed(&anyhow::anyhow!("HTTP 403: Forbidden")));
+    }
 
     #[test]
     fn only_older_builds_are_asked_for_the_tv_player_script() {

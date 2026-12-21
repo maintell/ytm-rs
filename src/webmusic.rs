@@ -193,6 +193,15 @@ impl Session {
         ["SAPISID", "__Secure-1PAPISID"].iter().any(|name| self.get(name).is_some_and(|v| !v.trim().is_empty()))
     }
 
+    /// Whether Google bound this sign-in to the browser that made it (device-bound session
+    /// cookies, `__Secure-1PSIDRTS` and `__Secure-3PSIDRTS`). A copy used outside that
+    /// browser stops working after some hours: the browser keeps it alive with a key only
+    /// it holds, and the app's rotation can't. The sign-in window turns that off (see
+    /// `proxy::webview`); cookies pasted from a normal Chrome or Edge window carry it.
+    pub fn device_bound(&self) -> bool {
+        ["__Secure-1PSIDRTS", "__Secure-3PSIDRTS"].iter().any(|name| self.get(name).is_some_and(|v| !v.trim().is_empty()))
+    }
+
     /// `SAPISIDHASH` authorization, as the web clients send it.
     fn authorization(&self, origin: &str) -> anyhow::Result<String> {
         let ts = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
@@ -299,15 +308,20 @@ impl Session {
         self.login == other.login
     }
 
-    async fn post(&self, http: &reqwest::Client, origin: &str, endpoint: &str, client: (&str, &str, &str), body: Value) -> anyhow::Result<Value> {
+    async fn post(&self, http: &reqwest::Client, origin: &str, endpoint: &str, client: (&str, &str, &str), body: Value, visitor: Option<&str>) -> anyhow::Result<Value> {
         let (number, version, ua) = client;
-        let req = http
+        let mut req = http
             .post(format!("{origin}/youtubei/v1/{endpoint}?prettyPrint=false"))
             .header("User-Agent", ua)
             .header("X-YouTube-Client-Name", number)
             .header("X-YouTube-Client-Version", version)
             .header("Origin", origin)
             .header("X-Origin", origin);
+        // The site's own signed-in requests carry the browser's visitor ID; the PO token
+        // in the player body is bound to it, so the two must be the same.
+        if let Some(v) = visitor.or(self.visitor_data.as_deref()) {
+            req = req.header("X-Goog-Visitor-Id", v);
+        }
         let resp = self
             .sign(req, origin)?
             // The Premium check's browse page is about 1 MB, slow through Tor.
@@ -380,16 +394,19 @@ impl Session {
         const WEB: &str = "2.20260708.00.00";
         // English: the logo's tooltip is matched as English text below.
         let body = json!({"context": {"client": {"clientName": "WEB", "clientVersion": WEB, "hl": ENGLISH.hl, "gl": ENGLISH.gl}}, "browseId": "FEwhat_to_watch"});
-        let resp = self.post(http, "https://www.youtube.com", "browse", ("1", WEB, UA), body).await?;
+        let resp = self.post(http, "https://www.youtube.com", "browse", ("1", WEB, UA), body, None).await?;
         let logo = &resp["topbar"]["desktopTopbarRenderer"]["logo"]["topbarLogoRenderer"];
         Ok(logo["iconImage"]["iconType"] == "YOUTUBE_PREMIUM_LOGO"
             || logo["tooltipText"].to_string().to_lowercase().contains("premium"))
     }
 
     /// The web player's answer for `video_id`, if it's playable. `sts`: the player
-    /// script's signature timestamp, see [`player_body`].
-    async fn player(&self, http: &reqwest::Client, video_id: &str, sts: u32) -> anyhow::Result<Value> {
-        let resp = self.post(http, "https://music.youtube.com", "player", ("67", VERSION, UA), player_body(video_id, sts)).await?;
+    /// script's signature timestamp, see [`player_body`]. `visitor` and `pot`: the visitor
+    /// ID the request carries and the PO token bound to it (both for `WEB_REMIX`'s
+    /// `serviceIntegrityDimensions`), which YouTube wants before it serves a full stream.
+    async fn player(&self, http: &reqwest::Client, video_id: &str, sts: u32, visitor: Option<&str>, pot: Option<&str>) -> anyhow::Result<Value> {
+        let body = player_body_with(video_id, sts, visitor.or(self.visitor_data.as_deref()), pot);
+        let resp = self.post(http, "https://music.youtube.com", "player", ("67", VERSION, UA), body, visitor).await?;
         playable(resp)
     }
 
@@ -401,14 +418,18 @@ impl Session {
     /// the solver's own time limit, and a failure isn't retried for 10 minutes.
     pub async fn feed(&self, http: &reqwest::Client, solver: &Solver, video_id: &str) -> anyhow::Result<Option<Feed>> {
         let player = solver.player(http).await?;
-        feed_of(&self.player(http, video_id, player.sts).await?)
+        feed_of(&self.player(http, video_id, player.sts, None, None).await?)
     }
 
-    /// The stream `pick_format` takes for `want`.
-    pub async fn audio_stream(&self, http: &reqwest::Client, solver: &Solver, video_id: &str, want: Want) -> anyhow::Result<Audio> {
+    /// The stream `pick_format` takes for `want`. `visitor` and the two tokens are for a
+    /// bot-checked network: a `WEB_REMIX` player request without a token bound to the
+    /// visitor data it carries answers with a stream googlevideo cuts off at about 1 MiB.
+    /// `url_pot` is the video's own token, put on the stream URL.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn audio_stream(&self, http: &reqwest::Client, solver: &Solver, video_id: &str, want: Want, visitor: Option<&str>, player_pot: Option<&str>, url_pot: Option<&str>) -> anyhow::Result<Audio> {
         let player = solver.player(http).await?;
-        let resp = self.player(http, video_id, player.sts).await?;
-        stream_of(&resp, solver, &player, video_id, want, None).await
+        let resp = self.player(http, video_id, player.sts, visitor, player_pot).await?;
+        stream_of(&resp, solver, &player, video_id, want, url_pot).await
     }
 }
 
@@ -540,6 +561,20 @@ fn player_body(video_id: &str, sts: u32) -> Value {
     })
 }
 
+/// [`player_body`] with the browser's visitor ID in its context and `pot`, the PO token
+/// bound to that ID, in `serviceIntegrityDimensions`: what the site's own page sends, and
+/// what googlevideo wants before it serves more than about 1 MiB of a web client's stream.
+fn player_body_with(video_id: &str, sts: u32, visitor: Option<&str>, pot: Option<&str>) -> Value {
+    let mut body = player_body(video_id, sts);
+    if let Some(v) = visitor {
+        body["context"]["client"]["visitorData"] = json!(v);
+    }
+    if let Some(pot) = pot {
+        body["serviceIntegrityDimensions"] = json!({ "poToken": pot });
+    }
+    body
+}
+
 /// The web player's `isExternallyHostedPodcast`: its one progressive format is the
 /// feed's file, without challenges to solve (base.js plays its URL unchanged).
 fn feed_of(resp: &Value) -> anyhow::Result<Option<Feed>> {
@@ -595,6 +630,15 @@ mod tests {
     }
 
     #[test]
+    fn a_device_bound_sign_in_is_recognized() {
+        let bound = |cookie: &str| Session::new(cookie.into(), 0, None).device_bound();
+        assert!(bound("SAPISID=x; __Secure-1PSIDRTS=y"));
+        assert!(bound("__Secure-3PSIDRTS=y"));
+        assert!(!bound("SAPISID=x; __Secure-1PSIDTS=y"));
+        assert!(!bound("__Secure-1PSIDRTS="));
+    }
+
+    #[test]
     fn an_rss_episode_is_its_feeds_file() {
         // Shaped as base.js reads it: the 3pp flag, then `formats[0]` played as is.
         let rss = json!({
@@ -617,6 +661,17 @@ mod tests {
         assert_eq!(body["videoId"], "M77cW_SUPm4");
         assert_eq!(body["playbackContext"]["contentPlaybackContext"]["signatureTimestamp"], 20412);
         assert_eq!(body["context"]["client"]["clientName"], "WEB_REMIX");
+    }
+
+    #[test]
+    fn a_bot_checked_request_carries_the_visitor_and_its_token() {
+        let body = player_body_with("M77cW_SUPm4", 20412, Some("visitor-1"), Some("pot-token"));
+        assert_eq!(body["context"]["client"]["visitorData"], "visitor-1");
+        assert_eq!(body["serviceIntegrityDimensions"]["poToken"], "pot-token");
+        // A Premium account needs neither; neither goes in.
+        let plain = player_body_with("M77cW_SUPm4", 20412, None, None);
+        assert!(plain["context"]["client"].get("visitorData").is_none());
+        assert!(plain.get("serviceIntegrityDimensions").is_none());
     }
 
     #[test]

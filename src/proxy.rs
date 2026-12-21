@@ -355,9 +355,13 @@ pub fn webview(b: wry::WebViewBuilder<'_>, unbound: bool) -> wry::WebViewBuilder
     #[cfg(windows)]
     {
         use wry::WebViewBuilderExtWindows;
-        // wry's own defaults, which these arguments replace.
+        // wry's own defaults, which these arguments replace. Every DeviceBoundSessions
+        // feature is off, not just the main one: Chromium turns the sub-features on by
+        // themselves, and a sign-in it binds to this window's key stops working after a
+        // few hours once the window is gone (see `login::run`).
         const DEFAULT: &str = "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection";
-        let features = if unbound { format!("{DEFAULT},DeviceBoundSessions,EnableBoundSessionCredentials") } else { DEFAULT.to_owned() };
+        const DBSC: &str = "DeviceBoundSessions,DeviceBoundSessionsForSingleSignOn,DeviceBoundSessionsFederatedRegistration,DeviceBoundSessionsForRestrictedSites,DeviceBoundSessionsClientCertSelection,DeviceBoundSessionsBypassDeferralsForRefreshRequests";
+        let features = if unbound { format!("{DEFAULT},{DBSC}") } else { DEFAULT.to_owned() };
         match (active(), active().resolve()) {
             (Setting::Off, _) => return b.with_additional_browser_args(format!("{features} --no-proxy-server")),
             (Setting::Custom(_), Some(p)) => {

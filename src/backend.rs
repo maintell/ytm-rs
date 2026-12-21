@@ -95,6 +95,10 @@ fn liked_rest() -> std::time::Duration {
     std::time::Duration::from_millis(random_between(120_000, 300_000))
 }
 
+/// Liked songs in a row that couldn't be fetched before the run gives up: nothing the
+/// run can fix (a blocked network, an expired sign-in) will fix itself on the next one.
+const LIKED_FAILURES: usize = 8;
+
 /// Sleep for `d`, waking every so often to stop (`false`) when liked-songs caching has been
 /// turned off meanwhile.
 async fn sleep_liked(d: std::time::Duration) -> bool {
@@ -1508,18 +1512,35 @@ impl Backend {
     /// Google signs out a copy that stops taking new ones.
     fn keep_signed_in(&self) {
         const EVERY: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+        /// A rotation that failed (a timed-out request, a flaky line) is tried again
+        /// soon: letting the cookies go stale for a whole interval is what signs a
+        /// copied session out.
+        const RETRY: std::time::Duration = std::time::Duration::from_secs(60);
         let this = self.clone();
         self.rt.spawn(async move {
+            let mut failures = 0u32;
             loop {
+                let mut wait = EVERY;
                 if this.api.account().is_some() {
                     this.api.ensure_visitor().await;
                     match this.api.rotate().await {
-                        Ok(()) => log::debug!("session cookies refreshed"),
-                        Err(e) if e.is::<webmusic::Revoked>() => this.check_session().await,
-                        Err(e) => log::info!("refreshing session cookies failed: {e:#}"),
+                        Ok(()) => {
+                            failures = 0;
+                            log::info!("session cookies refreshed");
+                        }
+                        Err(e) if e.is::<webmusic::Revoked>() => {
+                            this.check_session().await;
+                        }
+                        Err(e) => {
+                            // A run of failures (the endpoint rate-limiting, the line
+                            // down) goes back to the slow pace after a few quick tries.
+                            failures += 1;
+                            wait = if failures <= 5 { RETRY } else { EVERY };
+                            log::info!("refreshing session cookies failed: {e:#}; trying again in {} s", wait.as_secs());
+                        }
                     }
                 }
-                tokio::time::sleep(EVERY).await;
+                tokio::time::sleep(wait).await;
             }
         });
     }
@@ -2845,6 +2866,7 @@ impl Backend {
             self.wake();
         }
         let mut kept = 0usize;
+        let mut failures = 0usize;
         let mut before_rest = liked_rest_after();
         for id in &ids {
             // Turned off while this ran: what's kept stays, the rest waits for the next run.
@@ -2878,9 +2900,20 @@ impl Backend {
             }
             // Fetched whole, the way a prefetch is: the download task keeps it on disk.
             let found = match self.find_stream(id).await {
-                Ok(found) => found,
+                Ok(found) => {
+                    failures = 0;
+                    found
+                }
                 Err(e) => {
                     log::debug!("liked songs cache: {id} not fetched: {e:#}");
+                    // A network or a sign-in that won't serve songs won't serve the next
+                    // one either: 957 more tries would only hammer YouTube (and its risk
+                    // control) until the next run. Stop and let a later run try again.
+                    failures += 1;
+                    if failures >= LIKED_FAILURES {
+                        log::warn!("liked songs cache: stopped after {failures} songs in a row couldn't be fetched");
+                        break;
+                    }
                     continue;
                 }
             };
@@ -3108,6 +3141,12 @@ impl Backend {
             let names: Vec<&str> = cookie.split(';').filter_map(|kv| kv.trim().split('=').next()).take(40).collect();
             log::warn!("cookie sign-in rejected: {e:#}; cookie names: {names:?}");
         })?;
+        if session.device_bound() {
+            // Google binds these to the browser that signed in; the app can't prove it is
+            // that browser, so the copy is signed out after some hours. The sign-in window
+            // turns that off (see `proxy::webview`).
+            log::warn!("sign-in cookies carry device-bound session cookies (__Secure-*PSIDRTS): this sign-in will expire in a few hours; sign in with the in-app window instead");
+        }
         self.api.sign_in(session);
         // The sign-in window's copy of the session would go stale as the app takes new
         // cookies, and opening it again would show Google the old ones, which it treats
@@ -4093,7 +4132,26 @@ impl Backend {
             }
             Source::WebMusic => {
                 let session = self.api.account().ok_or_else(|| anyhow::anyhow!("signed out"))?;
-                match session.audio_stream(&self.http(), &self.jsc, video_id, want).await? {
+                // A bot-checked network answers the web player with a stream googlevideo
+                // cuts off at about 1 MiB unless the request carries a PO token bound to
+                // its visitor data and the URL carries the video's token. A Premium
+                // account's streams play without them; minting would only slow them down.
+                let mut visitor = session.visitor_data.clone().filter(|v| !v.is_empty());
+                let (player_pot, url_pot) = if self.is_premium(&session).await {
+                    (None, None)
+                } else {
+                    if visitor.is_none() {
+                        visitor = self.api.visitor_data(false).await.ok();
+                    }
+                    match &visitor {
+                        Some(vd) => (
+                            innertube::pot_for(vd, "the signed-in web player request").await,
+                            innertube::pot_for(video_id, "the signed-in stream URL").await,
+                        ),
+                        None => (None, None),
+                    }
+                };
+                match session.audio_stream(&self.http(), &self.jsc, video_id, want, visitor.as_deref(), player_pot.as_deref(), url_pot.as_deref()).await? {
                     webmusic::Audio::YouTube(s) => plain(s, webmusic::UA),
                     webmusic::Audio::Feed(feed) => self.feed_stream(feed).await?,
                 }
@@ -4199,15 +4257,16 @@ impl Backend {
     }
 
     async fn visionos_stream(&self, video_id: &str, want: Want) -> anyhow::Result<innertube::Stream> {
+        let signed_in = self.api.account().is_some();
         let vd = self.api.visitor_data(false).await?;
-        match innertube::audio_stream(&self.http(), &self.jsc, video_id, &vd, want).await {
+        match innertube::audio_stream(&self.http(), &self.jsc, video_id, &vd, want, signed_in).await {
             Ok(s) => Ok(s),
             Err(e) if needs_account(&e) => Err(e),
             Err(e) => {
                 // A stale/flagged visitor ID is the usual cause; retry once with a fresh one.
                 log::info!("visionOS player: {e:#}; retrying with new visitor data");
                 let vd = self.api.visitor_data(true).await?;
-                innertube::audio_stream(&self.http(), &self.jsc, video_id, &vd, want).await
+                innertube::audio_stream(&self.http(), &self.jsc, video_id, &vd, want, signed_in).await
             }
         }
     }
@@ -5023,7 +5082,7 @@ mod resolve_tests {
         let (http, solver) = (reqwest::Client::new(), jsc::Solver::new(&dir));
         let id = std::env::var("YTM_RSS_EPISODE").unwrap_or_else(|_| "M77cW_SUPm4".into());
         let vd = api.visitor_data(false).await.unwrap();
-        let Err(e) = innertube::audio_stream(&http, &solver, &id, &vd, Want::Aac).await else { panic!("visionOS played {id}") };
+        let Err(e) = innertube::audio_stream(&http, &solver, &id, &vd, Want::Aac, false).await else { panic!("visionOS played {id}") };
         println!("visionOS: {e:#}");
         assert!(not_available(&e), "{e:#}");
         let t = std::time::Instant::now();
